@@ -1,0 +1,3 @@
+#!/bin/bash
+# Wrapper for 3dsxtool using absolute toolchain path
+/opt/devkitpro/devkitARM/bin/3dsxtool "$@"

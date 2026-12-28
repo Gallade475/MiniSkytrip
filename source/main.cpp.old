@@ -1,0 +1,490 @@
+#include <3ds.h>
+#include <citro3d.h>
+#include <string.h>
+#include <math.h>
+
+// Include our manually generated shader asset header
+#include "../include/vshader_vsh.h"
+
+// =====================================================================
+// 1. CONSTANTS & STRUCTURES
+// =====================================================================
+#define DISPLAY_TRANSFER_FLAGS \
+    (GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(1) | GX_TRANSFER_RAW_COPY(0) | \
+     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
+     GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+
+typedef struct {
+    float position[3];
+    float texcoord[2];
+    float normal[3];
+} Vertex;
+
+// Simple flat plain definition for the landmass (2 triangles forming a square)
+static const Vertex landmassVertices[] = {
+    { {-50.0f, 0.0f, -50.0f}, {0.0f, 0.0f}, {0.0f, 1.0f, 0.0f} },
+    { { 50.0f, 0.0f, -50.0f}, {1.0f, 0.0f}, {0.0f, 1.0f, 0.0f} },
+    { {-50.0f, 0.0f,  50.0f}, {0.0f, 1.0f}, {0.0f, 1.0f, 0.0f} },
+    
+    { {-50.0f, 0.0f,  50.0f}, {0.0f, 1.0f}, {0.0f, 1.0f, 0.0f} },
+    { { 50.0f, 0.0f, -50.0f}, {1.0f, 0.0f}, {0.0f, 1.0f, 0.0f} },
+    { { 50.0f, 0.0f,  50.0f}, {1.0f, 1.0f}, {0.0f, 1.0f, 0.0f} },
+};
+
+// =====================================================================
+// 2. GLOBAL VARIABLES
+// =====================================================================
+static DVLB_s* vshader_dvlb;
+static shaderProgram_s program;
+
+// Shader uniform register locations
+static s8 uLoc_projection;
+static s8 uLoc_modelView;
+
+// Memory buffer pointers
+static void* vbo_data;
+
+// 3D Matrix Configurations
+static C3D_Mtx projection;
+static C3D_LightEnv lightEnv;
+static C3D_Light light;
+
+// =====================================================================
+// 3. MENU SYSTEM
+// =====================================================================
+typedef enum {
+    MENU_SELECT_PLAYER,
+    MENU_SELECT_POKEMON,
+    MENU_SELECT_TIME,
+    MENU_FLYING,
+    MENU_EXIT
+} MenuState;
+
+typedef struct {
+    char name[32];
+    float x, y;
+    float width, height;
+    bool selected;
+    bool visible;
+} MenuItem;
+
+static MenuItem menuItems[3];
+static int currentMenuIndex = 0;
+static MenuState currentState = MENU_SELECT_PLAYER;
+
+// =====================================================================
+// 4. PLAYER DATA
+// =====================================================================
+typedef enum {
+    PLAYER_BRENDAN,
+    PLAYER_MAY
+} PlayerType;
+
+typedef struct {
+    PlayerType type;
+    float x, y, z;
+    float speed;
+    float angle;
+    float boost;
+} Player;
+
+static Player player;
+
+// =====================================================================
+// 5. POKEMON DATA
+// =====================================================================
+typedef enum {
+    POKEMON_LATIOS,
+    POKEMON_LATIAS
+} PokemonType;
+
+typedef struct {
+    PokemonType type;
+    float x, y, z;
+    float speed;
+    float angle;
+    float boost;
+} Pokemon;
+
+static Pokemon pokemon;
+
+// =====================================================================
+// 6. TIME OF DAY DATA
+// =====================================================================
+typedef enum {
+    TIME_DAY,
+    TIME_EVENING,
+    TIME_NIGHT
+} TimeOfDay;
+
+static TimeOfDay currentTime = TIME_DAY;
+
+// =====================================================================
+// 7. TEXTURE LOADING
+// =====================================================================
+static void loadTexture(const char* filename, C3D_Tex* tex, C3D_TexGen* gen) {
+    u32 texSize = fileOpen(filename, "rb");
+    if (texSize == 0) {
+        texSize = fileOpen("../gfx/" filename, "rb");
+    }
+    if (texSize > 0) {
+        u8* texData = linearAlloc(texSize);
+        fileRead(texData, texSize, fileOpen(filename, "rb"));
+        fileClose(fileOpen(filename, "rb"));
+        
+        C3D_TexInit(tex, texSize, 0);
+        C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
+        C3D_TexSetWrap(tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        C3D_TexUpload(tex, texData, 0);
+        linearFree(texData);
+    }
+}
+
+// =====================================================================
+// 8. INITIALIZATION
+// =====================================================================
+static void sceneInit(void) {
+    // A. Parse the Shader Binary manually integrated via the compiler bypass
+    u32 calculated_size = (u32)(vshader_vsh_end - vshader_vsh);
+    
+    // Kept standard: DVLB_ParseBinary
+    vshader_dvlb = DVLB_ParseFile((u32*)vshader_vsh, calculated_size);
+    
+    shaderProgramInit(&program);
+    shaderProgramSetVsh(&program, &vshader_dvlb->DVLE[0]);
+
+    // B. Cache uniform locations from the vertex shader definitions
+    uLoc_projection = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
+    uLoc_modelView  = shaderInstanceGetUniformLocation(program.vertexShader, "modelView");
+
+    // C. Setup Vertex Attribute Buffers (VBO) layout
+    C3D_AttrInfo* attrInfo = C3D_GetAttrInfo();
+    AttrInfo_Init(attrInfo);
+    AttrInfo_AddLoader(attrInfo, 0, GPU_FLOAT, 3); // Position: X, Y, Z
+    AttrInfo_AddLoader(attrInfo, 1, GPU_FLOAT, 2); // TexCoord: U, V
+    AttrInfo_AddLoader(attrInfo, 2, GPU_FLOAT, 3); // Normal:   nX, nY, nZ
+
+    // D. Allocate memory and copy geometry payload to linear hardware memory
+    vbo_data = linearAlloc(sizeof(landmassVertices));
+    memcpy(vbo_data, landmassVertices, sizeof(landmassVertices));
+
+    C3D_BufInfo* bufInfo = C3D_GetBufInfo();
+    BufInfo_Init(bufInfo);
+    BufInfo_Add(bufInfo, vbo_data, sizeof(Vertex), 3, 0x210);
+
+    // E. Configure Projection Matrix (FOV, Aspect Ratio, Near/Far clipping limits)
+    Mtx_PerspStereoTilt(&projection, C3D_AngleFromDegrees(60.0f), C3D_AspectRatioTop, 0.1f, 1000.0f, 0.0f, 0.0f, false);
+
+    // F. Setup Daytime Ambient Lighting Environment
+    C3D_LightEnvInit(&lightEnv);
+    C3D_LightEnvBind(&lightEnv);
+
+    C3D_LightInit(&light, &lightEnv);
+    C3D_LightColor(&light, 1.0f, 0.95f, 0.8f); // Bright golden-white morning sunshine
+    
+    C3D_FVec lightPos = {{ 0.0f, 50.0f, 0.0f, 1.0f }}; // Sun overhead
+    C3D_LightPosition(&light, &lightPos);
+
+    // G. Configure Texturing Stage
+    C3D_TexEnv* env = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, (GPU_TEVSRC)0);
+    C3D_TexEnvOpRgb(env, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR);
+    C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_ALPHA, GPU_TEVOP_A_SRC_ALPHA);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+
+    // H. Initialize Player
+    player.x = 0.0f;
+    player.y = 0.0f;
+    player.z = 0.0f;
+    player.speed = 0.0f;
+    player.angle = 0.0f;
+    player.boost = 0.0f;
+
+    // I. Initialize Pokemon
+    pokemon.x = 0.0f;
+    pokemon.y = 0.0f;
+    pokemon.z = 0.0f;
+    pokemon.speed = 0.0f;
+    pokemon.angle = 0.0f;
+    pokemon.boost = 0.0f;
+
+    // J. Initialize Menu Items
+    strcpy(menuItems[0].name, "Brendan");
+    strcpy(menuItems[1].name, "May");
+    strcpy(menuItems[2].name, "Latios");
+    strcpy(menuItems[3].name, "Latias");
+    strcpy(menuItems[4].name, "Day");
+    strcpy(menuItems[5].name, "Evening");
+    strcpy(menuItems[6].name, "Night");
+    
+    menuItems[0].x = 0.0f;
+    menuItems[1].x = 0.0f;
+    menuItems[2].x = 0.0f;
+    menuItems[3].x = 0.0f;
+    menuItems[4].x = 0.0f;
+    menuItems[5].x = 0.0f;
+    menuItems[6].x = 0.0f;
+    
+    menuItems[0].y = 100.0f;
+    menuItems[1].y = 150.0f;
+    menuItems[2].y = 200.0f;
+    menuItems[3].y = 250.0f;
+    menuItems[4].y = 300.0f;
+    menuItems[5].y = 350.0f;
+    menuItems[6].y = 400.0f;
+    
+    menuItems[0].width = 150.0f;
+    menuItems[1].width = 150.0f;
+    menuItems[2].width = 150.0f;
+    menuItems[3].width = 150.0f;
+    menuItems[4].width = 150.0f;
+    menuItems[5].width = 150.0f;
+    menuItems[6].width = 150.0f;
+    
+    menuItems[0].height = 40.0f;
+    menuItems[1].height = 40.0f;
+    menuItems[2].height = 40.0f;
+    menuItems[3].height = 40.0f;
+    menuItems[4].height = 40.0f;
+    menuItems[5].height = 40.0f;
+    menuItems[6].height = 40.0f;
+    
+    menuItems[0].selected = true;
+    menuItems[1].selected = false;
+    menuItems[2].selected = false;
+    menuItems[3].selected = false;
+    menuItems[4].selected = false;
+    menuItems[5].selected = false;
+    menuItems[6].selected = false;
+    
+    menuItems[0].visible = true;
+    menuItems[1].visible = true;
+    menuItems[2].visible = true;
+    menuItems[3].visible = true;
+    menuItems[4].visible = true;
+    menuItems[5].visible = true;
+    menuItems[6].visible = true;
+}
+
+// =====================================================================
+// 9. CLEANUP / DEINITIALIZATION
+// =====================================================================
+static void sceneExit(void) {
+    linearFree(vbo_data);
+    shaderProgramFree(&program);
+    DVLB_Free(vshader_dvlb);
+}
+
+// =====================================================================
+// 10. MAIN EXECUTION ROUTINE
+// =====================================================================
+int main(int argc, char* argv[]) {
+    // Core system bootstrap
+    gfxInitDefault();
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+
+    // Bind rendering context to the 3DS top left eye hardware layers
+    C3D_RenderTarget* target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+
+    // Trigger configuration
+    sceneInit();
+
+    // Setup initial camera positioning context
+    float camX = 0.0f,  camY = 5.0f,  camZ = 15.0f;
+    float tarX = 0.0f,  tarY = 0.0f,  tarZ = 0.0f;
+
+    // Application polling lifecycle loop
+    while (aptMainLoop()) {
+        hidScanInput();
+        u32 kDown = hidKeysDown();
+        u32 kHeld = hidKeysHeld();
+        
+        // Handle menu navigation
+        if (currentState == MENU_SELECT_PLAYER) {
+            // Move selection up/down
+            if (kDown & KEY_UP) {
+                menuItems[currentMenuIndex].selected = false;
+                currentMenuIndex = (currentMenuIndex - 1 + 2) % 2;
+                menuItems[currentMenuIndex].selected = true;
+            }
+            if (kDown & KEY_DOWN) {
+                menuItems[currentMenuIndex].selected = false;
+                currentMenuIndex = (currentMenuIndex + 1) % 2;
+                menuItems[currentMenuIndex].selected = true;
+            }
+            // Confirm selection
+            if (kDown & KEY_A) {
+                player.type = menuItems[0].selected ? PLAYER_BRENDAN : PLAYER_MAY;
+                currentState = MENU_SELECT_POKEMON;
+                currentMenuIndex = 0;
+                menuItems[0].selected = true;
+                menuItems[1].selected = false;
+                menuItems[2].selected = false;
+                menuItems[3].selected = false;
+                menuItems[4].selected = false;
+                menuItems[5].selected = false;
+                menuItems[6].selected = false;
+            }
+            // Exit to homebrew menu
+            if (kDown & KEY_START) break;
+        }
+        else if (currentState == MENU_SELECT_POKEMON) {
+            // Move selection up/down
+            if (kDown & KEY_UP) {
+                menuItems[currentMenuIndex].selected = false;
+                currentMenuIndex = (currentMenuIndex - 1 + 2) % 2;
+                menuItems[currentMenuIndex].selected = true;
+            }
+            if (kDown & KEY_DOWN) {
+                menuItems[currentMenuIndex].selected = false;
+                currentMenuIndex = (currentMenuIndex + 1) % 2;
+                menuItems[currentMenuIndex].selected = true;
+            }
+            // Confirm selection
+            if (kDown & KEY_A) {
+                pokemon.type = menuItems[0].selected ? POKEMON_LATIOS : POKEMON_LATIAS;
+                currentState = MENU_SELECT_TIME;
+                currentMenuIndex = 0;
+                menuItems[0].selected = true;
+                menuItems[1].selected = false;
+                menuItems[2].selected = false;
+                menuItems[3].selected = false;
+                menuItems[4].selected = false;
+                menuItems[5].selected = false;
+                menuItems[6].selected = false;
+            }
+            // Exit to homebrew menu
+            if (kDown & KEY_START) break;
+        }
+        else if (currentState == MENU_SELECT_TIME) {
+            // Move selection up/down
+            if (kDown & KEY_UP) {
+                menuItems[currentMenuIndex].selected = false;
+                currentMenuIndex = (currentMenuIndex - 1 + 3) % 3;
+                menuItems[currentMenuIndex].selected = true;
+            }
+            if (kDown & KEY_DOWN) {
+                menuItems[currentMenuIndex].selected = false;
+                currentMenuIndex = (currentMenuIndex + 1) % 3;
+                menuItems[currentMenuIndex].selected = true;
+            }
+            // Confirm selection
+            if (kDown & KEY_A) {
+                currentTime = menuItems[0].selected ? TIME_DAY : 
+                            (menuItems[1].selected ? TIME_EVENING : TIME_NIGHT);
+                currentState = MENU_FLYING;
+            }
+            // Exit to homebrew menu
+            if (kDown & KEY_START) break;
+        }
+        else if (currentState == MENU_FLYING) {
+            // Handle flying controls
+            // X button: fly up
+            if (kDown & KEY_X) {
+                player.y += 0.5f;
+                pokemon.y += 0.5f;
+            }
+            // Y button: fly down
+            if (kDown & KEY_Y) {
+                player.y -= 0.5f;
+                pokemon.y -= 0.5f;
+            }
+            // L button: loop up
+            if (kDown & KEY_L) {
+                player.angle += 0.1f;
+                pokemon.angle += 0.1f;
+            }
+            // R button: loop down
+            if (kDown & KEY_R) {
+                player.angle -= 0.1f;
+                pokemon.angle -= 0.1f;
+            }
+            // A or B button: boost
+            if (kDown & KEY_A || kDown & KEY_B) {
+                player.boost = 1.0f;
+                pokemon.boost = 1.0f;
+            } else {
+                player.boost = 0.0f;
+                pokemon.boost = 0.0f;
+            }
+            // Select button: restart to start menu
+            if (kDown & KEY_SELECT) {
+                currentState = MENU_SELECT_PLAYER;
+                currentMenuIndex = 0;
+                menuItems[0].selected = true;
+                menuItems[1].selected = false;
+                menuItems[2].selected = false;
+                menuItems[3].selected = false;
+                menuItems[4].selected = false;
+                menuItems[5].selected = false;
+                menuItems[6].selected = false;
+                player.y = 0.0f;
+                pokemon.y = 0.0f;
+            }
+            // Start button: return to homebrew menu
+            if (kDown & KEY_START) break;
+        }
+
+        // Bind the active graphics processing context pipeline
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        
+        // Set background color based on time of day
+        if (currentTime == TIME_DAY) {
+            C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x68B0D8FF, 0); // Daytime sky blue
+        } else if (currentTime == TIME_EVENING) {
+            C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x8B4513FF, 0); // Evening orange
+        } else {
+            C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x191970FF, 0); // Nighttime dark blue
+        }
+        
+        C3D_BindProgram(&program);
+
+        // Upload our global static projection matrix to the shader hardware registers
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_projection, &projection);
+
+        // Generate base camera orientation look matrix
+        C3D_Mtx viewMtx;
+        Mtx_LookAt(&viewMtx, 
+                   (C3D_FVec){camX, camY, camZ, 1.0f}, 
+                   (C3D_FVec){tarX, tarY, tarZ, 1.0f}, 
+                   (C3D_FVec){0.0f, 1.0f, 0.0f, 0.0f}, false);
+
+        // -------------------------------------------------------------
+        // PHASE 1: RENDERING THE SKYBOX ENVIRONMENT
+        // -------------------------------------------------------------
+        C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_ALL); // Disable depth layer processing
+        
+        C3D_Mtx skyboxView = viewMtx;
+        skyboxView.m[3]  = 0.0f; // Strip structural position transforms 
+        skyboxView.m[7]  = 0.0f; // This locks the skybox origin position to the camera center
+        skyboxView.m[11] = 0.0f;
+        
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &skyboxView);
+        
+        // [Uncomment below once skybox assets are loaded]
+        // bindSkyboxTextures();
+        // C3D_DrawArrays(GPU_TRIANGLES, 0, 36); // Assuming standard 36-vertex skybox cube
+
+        // -------------------------------------------------------------
+        // PHASE 2: RENDERING THE LANDMASS ENVIRONMENT
+        // -------------------------------------------------------------
+        C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL); // Re-enable physical depth checking
+        
+        // Pass full camera world translation matrix back to shader registers
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uLoc_modelView, &viewMtx);
+        
+        // Draw the flat landscape terrain plain geometry data
+        C3D_DrawArrays(GPU_TRIANGLES, 0, 6);
+
+        // Complete execution frame pipeline and hand off context layers to hardware screens
+        C3D_FrameEnd(0);
+    }
+
+    // Deallocate and dump memory pointers cleanly
+    sceneExit();
+    C3D_Fini();
+    gfxExit();
+    
+    return 0;
+}

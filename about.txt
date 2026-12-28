@@ -1,0 +1,30 @@
+This project is an incomplete attempt to recreate a standalone homebrew version of the "Soaring" minigame from Pokemon Omega Ruby and Alpha Sapphire for the Nintendo 3DS.
+Here are some of the folder contents:
+audio - Contains the original soundtrack for the game segment in 2 BCSTM files
+gfx - Contains textures for the landmass among some other shader files
+models - Contains 2 OBJ format 3D models, one for the land and water and the other for the skydome, additional files are needed for the player and the selected Pokemon (Latios/Latias)
+source - The main C++ file with all of the code
+
+The final result should be:
+A 3dsx executable which boots into a 2D menu asking the user who they want to play as. The two selections will be Brendan or May, the main characters of Pokemon Omega Ruby and Alpha Sapphire. After the user selects a player the menu will then ask what Pokemon they want to "fly" on. The two options will be Latios or Latias, the two Pokemon that the player is able to fly on in the original games. After that the next menu will ask what time of day the minigame should take place at, and the skydome and landmass should change colors to match the time, as in the original games. The soundtrack should also play according to the time, the daytime soundtrack playing during daytime and evening/morning, and the nighttime soundtrack playing during night. The minigame should also have the exact same controls as the original, with the player being able to fly up and down with the X and Y buttons, do and up or down loop with the L and R buttons, and boost with the A or B buttons. The Select button will restart the minigame to the start menu, and the Start button should return the console to the Homebrew Launcher.
+
+Below is a full list of all of the folders and their files in the directory:
+audio - bgm_sg_sky.dspadpcm.bcstm, bgm_sg_sky2.dspadpcm.bcstm
+bin - 3dsxtool, bin2o, picasso
+build - vshader.shbin, main.o, PokemonSoaring.elf, main.d, shader_vsh.c
+data - vshader.pica, vshader.vsh
+gfx - vshader.pica.old, vshader.pica, ground.png, ground_grass.png, house.png, kumo_yoko_a1.png, kumo_yoko_a2.png, sea_b.png, sky.png, skytrip_alpha_a.png, skytrip_alpha_b.png
+include - vshader_pica.h, vshader_vsh.h
+models - ad45_rs_flight_lati_map_hiru.obj, ad45_rs_flight_lati_map_hirusora.obj
+romfs -
+source - main.cpp.old, font.h, font_data.h, font.cpp, main.cpp, font.ttf
+originalromfs and citra are not listed as the contain too many files for me to manually list.
+
+Below is a list of files in the directory:
+Makefile
+main.o
+about.txt
+PokemonSoaring.lst
+PokemonSoaring.3dsx
+build3dsx.sh
+install-toolchain.sh

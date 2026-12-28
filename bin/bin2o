@@ -1,0 +1,3 @@
+#!/bin/bash
+# Wrapper for bin2o using absolute toolchain path
+/opt/devkitpro/devkitARM/bin/bin2o "$@"
