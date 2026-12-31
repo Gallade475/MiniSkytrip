@@ -1,30 +1,67 @@
-This project is an incomplete attempt to recreate a standalone homebrew version of the "Soaring" minigame from Pokemon Omega Ruby and Alpha Sapphire for the Nintendo 3DS.
-Here are some of the folder contents:
-audio - Contains the original soundtrack for the game segment in 2 BCSTM files
-gfx - Contains textures for the landmass among some other shader files
-models - Contains 2 OBJ format 3D models, one for the land and water and the other for the skydome, additional files are needed for the player and the selected Pokemon (Latios/Latias)
-source - The main C++ file with all of the code
+MINISKYTRIP
+===========
 
-The final result should be:
-A 3dsx executable which boots into a 2D menu asking the user who they want to play as. The two selections will be Brendan or May, the main characters of Pokemon Omega Ruby and Alpha Sapphire. After the user selects a player the menu will then ask what Pokemon they want to "fly" on. The two options will be Latios or Latias, the two Pokemon that the player is able to fly on in the original games. After that the next menu will ask what time of day the minigame should take place at, and the skydome and landmass should change colors to match the time, as in the original games. The soundtrack should also play according to the time, the daytime soundtrack playing during daytime and evening/morning, and the nighttime soundtrack playing during night. The minigame should also have the exact same controls as the original, with the player being able to fly up and down with the X and Y buttons, do and up or down loop with the L and R buttons, and boost with the A or B buttons. The Select button will restart the minigame to the start menu, and the Start button should return the console to the Homebrew Launcher.
+A standalone homebrew recreation of the "Soaring" minigame from Pokemon Omega
+Ruby and Alpha Sapphire, built for the original Nintendo 3DS / 2DS with
+devkitARM, libctru and Citro3D.  See README.md for the full feature list,
+controls and build instructions.
 
-Below is a full list of all of the folders and their files in the directory:
-audio - bgm_sg_sky.dspadpcm.bcstm, bgm_sg_sky2.dspadpcm.bcstm
-bin - 3dsxtool, bin2o, picasso
-build - vshader.shbin, main.o, PokemonSoaring.elf, main.d, shader_vsh.c
-data - vshader.pica, vshader.vsh
-gfx - vshader.pica.old, vshader.pica, ground.png, ground_grass.png, house.png, kumo_yoko_a1.png, kumo_yoko_a2.png, sea_b.png, sky.png, skytrip_alpha_a.png, skytrip_alpha_b.png
-include - vshader_pica.h, vshader_vsh.h
-models - ad45_rs_flight_lati_map_hiru.obj, ad45_rs_flight_lati_map_hirusora.obj
-romfs -
-source - main.cpp.old, font.h, font_data.h, font.cpp, main.cpp, font.ttf
-originalromfs and citra are not listed as the contain too many files for me to manually list.
+Version 1.0 (build tag "3D v1.0").
 
-Below is a list of files in the directory:
-Makefile
-main.o
-about.txt
-PokemonSoaring.lst
-PokemonSoaring.3dsx
-build3dsx.sh
-install-toolchain.sh
+WHAT THE GAME DOES
+------------------
+
+A 2D setup menu on the bottom screen asks who you want to play as (Brendan or
+May), which Pokemon you want to ride (Latios or Latias) and the time of day
+(Morning, Day, Evening or Night).  The top screen shows the rendered island
+and sky dome, orbiting in the menu and following the Pokemon in flight; the
+sky and soundtrack follow the chosen time of day, and the menu itself is
+silent.
+
+Flight controls (matching the original minigame):
+  X / Y        climb / dive (hold)
+  R / L        loop up / loop down (tap; one 3 second loop)
+  A / B        boost (tap; one 1 second forward burst)
+  Circle Pad   steer left/right; up/down is the throttle (forward, reverse,
+               centred = hover)
+  Select       back to the setup menu
+  Start        exit to the Homebrew Launcher
+
+The Pokemon can skim just above the buildings (altitude level 0, world Y 6)
+and is pushed up by a collision floor built from the real land model, so it
+cannot fly through the ground, volcano, ridges, buildings or islands.  An
+invisible soft boundary 320 units from the map centre turns the Pokemon back
+toward the island; nothing is drawn on the water.  The bottom screen shows
+the flight HUD, world/audio status and a Perf line.
+
+Boosting draws a tunnel of wind streaks around the flight path for the
+length of the burst (plus a short tail), and a loop leaves a trail of
+sparkles along the loop circle with an expanding ring and flash as the loop
+completes.  The masks are generated in code, so no extra files are needed;
+optional PNG overrides in gfx/ (fx_wind.png, fx_spark.png, fx_ring.png)
+replace them when present.
+
+FILES AND FOLDERS
+-----------------
+
+MiniSkytrip-SD.zip   ready-to-copy SD card folder MiniSkytrip/ with the
+                        .3dsx and every runtime asset (models, gfx, audio,
+                        skytrip/anim).  Copy it to sdmc:/3ds/ on the SD card.
+MiniSkytrip.3dsx     the built executable for the original 3DS / 2DS
+source/                 source code:
+  game.h, game.cpp        menu and flight logic (platform independent)
+  collision.cpp           terrain/building collision height field
+  main.cpp                3DS front end: rendering, audio, characters, HUD
+  anim.h, skin.h          skeletal animation and CPU skinning (host-tested)
+data/vshader.pica       PICA200 vertex shader source
+tests/                  host-side tests (bash tests/run_host_tests.sh)
+tools/                  skytrip_convert_anim.py, converts the Skytrip
+                        packages into skytrip/anim/*.json
+skytrip/                original Skytrip .bin packages (inputs for the tool)
+Makefile, build3dsx.sh  devkitARM build
+README.md               documentation
+about.txt               this file
+
+Runtime assets live inside MiniSkytrip-SD.zip (models/, gfx/*.png, audio/,
+skytrip/anim/); unzip it into the project root before running the host tests
+or building the SD folder.

@@ -1,17 +1,34 @@
-; Example PICA200 vertex shader
-
+; PICA200 vertex shader for MiniSkytrip (trimmed in v13)
+;
 ; Uniforms
+;   material rows are already multiplied by the theme's light colour on the
+;   CPU (setMaterial in source/main.cpp), and lightVec / lightHalfVec are
+;   stored the way the shader dots them, so the shader needs no extra
+;   multiplies or negations for the lighting terms.  Every model matrix is a
+;   rigid transform (camera rotation plus rotation/translation only), so unit
+;   normals stay unit and the normal is not renormalised either.
+;   v3 (incol, UBYTE4 RGBA) is the vertex colour.  The 3DS PICA does NOT
+;   normalise byte attributes: the shader reads the raw 0..255 values, so
+;   incol is multiplied into the lit colour and the result is scaled by
+;   1/255 (inv255 below) before the clamp.  (v25 omitted that divide, which
+;   clamped every terrain colour to white.)  RGB only; alpha is untouched.
+;   The land and sky dome carry the game's baked BCH colours (boosted on the
+;   CPU at load, see kColBoost* in source/main.cpp); every other mesh uses
+;   white (255,255,255) and is unchanged.
 .fvec projection[4], modelView[4]
-.fvec lightVec, lightHalfVec, lightClr, material[4]
+.fvec lightVec, lightHalfVec, material[4]
 .alias mat_amb material[0]
 .alias mat_dif material[1]
 .alias mat_spe material[2]
 .alias mat_emi material[3]
 
 ; Constants
-.constf myconst(0.0, 1.0, -1.0, -0.5)
+; (the unused -1 component now holds 1/255 for the UBYTE vertex colour
+;  divide; the old -1 and -0.5 were never referenced)
+.constf myconst(0.0, 1.0, 0.0039215686, -0.5)
 .alias  zeros myconst.xxxx ; Vector full of zeros
 .alias  ones  myconst.yyyy ; Vector full of ones
+.alias  inv255 myconst.zzzz ; 1/255: UBYTE vertex colours are raw 0..255
 
 ; Outputs
 .out outpos position
@@ -22,9 +39,10 @@
 .alias inpos v0
 .alias intex v1
 .alias innrm v2
+.alias incol v3
 
 .proc main
-	; Force the w component of inpos to be 1.0
+	; r0 = (inpos, 1)
 	mov r0.xyz, inpos
 	mov r0.w,   ones
 
@@ -40,44 +58,39 @@
 	dp4 outpos.z, projection[2], r1
 	dp4 outpos.w, projection[3], r1
 
-	; outtex = intex
+	; outtc = intex
 	mov outtc0, intex
 
-	; Transform the normal vector with the modelView matrix
-	; r1 = normalize(modelView * innrm)
+	; r1 = modelView * (innrm, 0); no renormalisation (see the header)
 	mov r0.xyz, innrm
 	mov r0.w,   zeros
-	dp4 r1.x,   modelView[0], r0
-	dp4 r1.y,   modelView[1], r0
-	dp4 r1.z,   modelView[2], r0
+	dp4 r1.x, modelView[0], r0
+	dp4 r1.y, modelView[1], r0
+	dp4 r1.z, modelView[2], r0
 	mov r1.w,   zeros
-	dp3 r2,     r1, r1 ; r2 = x^2+y^2+z^2 for each component
-	rsq r2,     r2     ; r2 = 1/sqrt(r2)  ''
-	mul r1,     r2, r1 ; r1 = r1*r2
 
-	; Calculate the diffuse level (r0.x) and the shininess level (r0.y)
-	; r0.x = max(0, -(lightVec * r1))
-	; r0.y = max(0, (-lightHalfVec[i]) * r1) ^ 2
-	dp3 r0.x, lightVec,      r1
-	add r0.x, zeros,         -r0
-	dp3 r0.y, -lightHalfVec, r1
+	; r0.x = max(0, lightVec . n)            (diffuse level)
+	; r0.y = max(0, lightHalfVec . n) ^ 2    (shininess level)
+	dp3 r0.x, lightVec,     r1
+	dp3 r0.y, lightHalfVec, r1
 	max r0,   zeros,         r0
 	mul r0.y, r0,            r0
 
-	; Accumulate the vertex color in r1, initializing it to the emission color
+	; lit colour = emi + spe * shininess + dif * diffuse + amb
+	; (every material row already carries the light colour; the uniform has
+	; to be the first operand of add, PICA rejects it as the second)
 	mov r1, mat_emi
+	mad r1, r0.yyyy, mat_spe, r1
+	mad r1, r0.xxxx, mat_dif, r1
+	add r1, mat_amb, r1
 
-	; r1 += specularColor * lightClr * shininessLevel
-	mul r2, lightClr, r0.yyyy
-	mad r1, r2, mat_spe, r1
-
-	; r1 += diffuseColor * lightClr * diffuseLevel
-	mul r2, lightClr, r0.xxxx
-	mad r1, r2, mat_dif, r1
-
-	; r1 += ambientColor * lightClr
-	mov r2, lightClr
-	mad r1, r2, mat_amb, r1
+	; v1.0: r1.rgb *= vertex colour (v3 = incol, raw 0..255), then /255.
+	; (The PICA only accepts a constant in source1, so 1/255 is copied to
+	; r2 first.)  The alpha (r1.w) is left as the material row set it, so
+	; alpha test and the texture alpha modulation behave as before.
+	mov r2.xyz, inv255
+	mul r1.xyz, r1, incol
+	mul r1.xyz, r1, r2
 
 	; outclr = clamp r1 to [0,1]
 	min outclr, ones, r1

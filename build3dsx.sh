@@ -1,58 +1,33 @@
-#!/bin/bash
-# Pokemon Soaring 3DS Demo - Build Script
-# This script compiles the project and packages it into a .3dsx file
+#!/usr/bin/env bash
+# Build MiniSkytrip with the devkitPro toolchain.
+# Usage: DEVKITPRO=/opt/devkitpro ./build3dsx.sh
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "=========================================="
-echo "Pokemon Soaring 3DS Demo - Build Script"
-echo "=========================================="
+export DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
+export PATH="$DEVKITPRO/devkitARM/bin:$DEVKITPRO/tools/bin:$PATH"
 
-# Clean previous build artifacts
-echo "[1/5] Cleaning previous build artifacts..."
-rm -rf build/
-rm -f PokemonSoaring.3dsx PokemonSoaring.elf PokemonSoaring.smdh
+if [[ ! -x "$DEVKITPRO/devkitARM/bin/arm-none-eabi-g++" ]]; then
+    echo "error: devkitARM not found under $DEVKITPRO" >&2
+    echo "Install devkitARM, libctru, citro3d and libpng, or set DEVKITPRO." >&2
+    exit 1
+fi
 
-# Create build directory
-mkdir -p build
+if ! command -v make >/dev/null 2>&1; then
+    echo "error: 'make' is required to build this project" >&2
+    exit 1
+fi
 
-# Compile PICA200 Vertex Shader
-echo "[2/5] Compiling PICA200 Vertex Shader..."
-picasso -o build/vshader.shbin gfx/vshader.pica
+echo "Building MiniSkytrip with make..."
+make -B
 
-# Generate shader binary object
-echo "[3/5] Generating shader binary object..."
-bin2o build/vshader.shbin build/vshader.shbin.o
+if [[ ! -s MiniSkytrip.3dsx ]]; then
+    echo "error: build finished without producing MiniSkytrip.3dsx" >&2
+    exit 1
+fi
 
-# Compile C++ source
-echo "[4/5] Compiling C++ source..."
-g++ -g -Wall -O2 -march=armv6k -mtune=mpcore -mfloat-abi=hard -mfpu=vfp \
-    -Iinclude -I/opt/devkitpro/libctru/include \
-    -c source/main.cpp -o build/main.o
-
-# Link ELF
-echo "[5/5] Linking ELF and packaging 3DSX..."
-arm-none-eabi-g++ -march=armv6k -mtune=mpcore -mfloat-abi=hard -mfpu=vfp \
-    -specs=3dsx.specs \
-    -L/opt/devkitpro/libctru/lib \
-    -lcitro3d -lctru -lm \
-    build/main.o build/vshader.shbin.o \
-    -o build/PokemonSoaring.elf
-
-# Package into 3DSX
-3dsxtool build/PokemonSoaring.elf PokemonSoaring.3dsx
-
-echo ""
-echo "=========================================="
-echo "Build Complete!"
-echo "=========================================="
-echo "Output files:"
-echo "  - build/PokemonSoaring.elf"
-echo "  - PokemonSoaring.3dsx"
-echo ""
-echo "To run on Citra emulator:"
-echo "  citra-qt.AppImage PokemonSoaring.3dsx"
-echo "=========================================="
+echo
+echo "Build complete: $SCRIPT_DIR/MiniSkytrip.3dsx"
