@@ -124,10 +124,6 @@ static inline u32 morton8(int x, int y) {
                  ((x & 4) << 2) | ((y & 4) << 3));
 }
 
-// Set once the terrain atlas has been patched, for the bottom-screen Land
-// line.  Since v23 the atlas is never repainted, so this stays false.
-static bool g_landEraseDone = false;
-
 // ground.png (the terrain atlas, land slot 0) is a 512x512 tile atlas used
 // exactly as authored: no texel of it is modified.  The reference FBX of the
 // ripped game files (Hoenn Landmass + Water.fbx) was compared triangle by
@@ -193,7 +189,7 @@ static bool loadPngTexture(Tex* out, const char* rel, bool eraseFacades = false)
             // eraseFacades (the land slot's atlas call) is kept for the call
             // sites and the host tests but no longer patches anything: since
             // v23 the terrain atlas is uploaded exactly as authored (see the
-            // note above).  g_landEraseDone therefore stays false.
+            // note above).
             (void)eraseFacades;
             // Mipmapped (v16): every PNG texture gets the full mip chain.  The
             // land atlas, the alpha overlay and the sea tile are sampled at
@@ -479,9 +475,10 @@ static bool parseIntPrefix(const char** pp, int* out) {
     return true;
 }
 
-// Crease angle (cosine) shared by the OBJ loader and the skinned characters:
-// adjacent faces whose normals are within 60 degrees of each other are
-// smoothed together (area-weighted); sharper edges keep their hard crease.
+// Crease angle (cosine) shared by the OBJ loader (land, sky and the
+// characters' rest-pose normals, which v1.3 skins): adjacent faces whose
+// normals are within 60 degrees of each other are smoothed together
+// (area-weighted); sharper edges keep their hard crease.
 #define SMOOTH_CREASE_COS 0.5f
 
 // Recomputes smooth normals for a triangle VBO whose corners are in
@@ -498,7 +495,7 @@ static bool parseIntPrefix(const char** pp, int* out) {
 // least creaseCos).  faceNormals (cornerCount floats = 3 per face) stores
 // the unit face normal of every face (zero for a degenerate face) once, so
 // the adjacency inner loop only dots vectors and never takes a square root
-// (the skinning path runs this every pose update).  faceNormals, head
+// (v1.3: this now runs once at load; posed character normals are skinned).  faceNormals, head
 // (srcCount ints) and next (cornerCount ints) are caller-provided scratch.
 template <typename CornerSrc>
 static void computeCreasedNormals(Vertex* vbo, int cornerCount, const CornerSrc* cornerSrc,
@@ -549,115 +546,6 @@ static void computeCreasedNormals(Vertex* vbo, int cornerCount, const CornerSrc*
     }
 }
 
-// Per-character normal-smoothing adjacency, built once at load: the VBO
-// topology never changes, only the positions do, and at 19-60 fps the skins
-// are re-posed every frame, so rebuilding the linked lists in
-// computeCreasedNormals every pose was pure overhead.  Corners are grouped by
-// source vertex: the corners of source s are cornerList[cornerOff[s] ..
-// cornerOff[s+1]) in descending corner order, with the face index of each
-// entry in faceList[].  Descending corner order is exactly the order the
-// linked-list version visits (head is the highest corner index and next
-// walks down), so both produce the same normals.
-struct ShadeAdj {
-    int  srcCount;
-    int  cornerCount; // VBO corners (3 per triangle face)
-    int* cornerOff;   // srcCount + 1 ints
-    int* cornerList;  // cornerCount ints: VBO corner indices
-    int* faceList;    // cornerCount ints: cornerList[k] / 3
-    float* faceNormals; // faceCount * 3 floats scratch
-};
-
-static void shadeAdjFree(ShadeAdj* a) {
-    free(a->cornerOff); free(a->cornerList); free(a->faceList); free(a->faceNormals);
-    memset(a, 0, sizeof(*a));
-}
-
-static bool shadeAdjBuild(ShadeAdj* a, const u16* cornerSrc, int cornerCount, int srcCount) {
-    memset(a, 0, sizeof(*a));
-    a->srcCount = srcCount;
-    a->cornerCount = cornerCount;
-    a->cornerOff = (int*)calloc((size_t)srcCount + 1, sizeof(int));
-    a->cornerList = (int*)malloc((size_t)cornerCount * sizeof(int));
-    a->faceList = (int*)malloc((size_t)cornerCount * sizeof(int));
-    a->faceNormals = (float*)malloc((size_t)cornerCount * sizeof(float));
-    int* cursor = (int*)malloc((size_t)srcCount * sizeof(int));
-    if (!a->cornerOff || !a->cornerList || !a->faceList || !a->faceNormals || !cursor) {
-        free(cursor);
-        shadeAdjFree(a);
-        return false;
-    }
-    for (int c = 0; c < cornerCount; ++c) a->cornerOff[(int)cornerSrc[c] + 1]++;
-    for (int s = 0; s < srcCount; ++s) {
-        a->cornerOff[s + 1] += a->cornerOff[s];
-        cursor[s] = a->cornerOff[s];
-    }
-    for (int c = cornerCount - 1; c >= 0; --c) {
-        const int s = (int)cornerSrc[c];
-        const int k = cursor[s]++;
-        a->cornerList[k] = c;
-        a->faceList[k] = c / 3;
-    }
-    free(cursor);
-    return true;
-}
-
-// Same normals as computeCreasedNormals, using the prebuilt ShadeAdj: no
-// linked lists, no per-corner head/next setup, and one reciprocal multiply
-// instead of three divisions per normal.  The degenerate-face handling is
-// folded into the maths: a degenerate face stores the zero normal, which can
-// never pass the dot >= creaseCos test (creaseCos > 0), and a corner whose sum
-// is empty can only belong to a degenerate own face (a non-degenerate own
-// face always passes its own test), so it gets the historic (0,1,0) fallback.
-static void computeCreasedNormalsAdj(Vertex* vbo, const ShadeAdj* adj,
-                                     float creaseCos) {
-    float* const faceNormals = adj->faceNormals;
-    const int* const faceList = adj->faceList;
-    const int faceCount = adj->cornerCount / 3;
-    for (int f = 0; f < faceCount; ++f) {
-        const Vertex* a = &vbo[f * 3 + 0];
-        const Vertex* b = &vbo[f * 3 + 1];
-        const Vertex* c = &vbo[f * 3 + 2];
-        const float ux = b->x - a->x, uy = b->y - a->y, uz = b->z - a->z;
-        const float wx = c->x - a->x, wy = c->y - a->y, wz = c->z - a->z;
-        float fx = uy * wz - uz * wy;
-        float fy = uz * wx - ux * wz;
-        float fz = ux * wy - uy * wx;
-        const float fl = sqrtf(fx * fx + fy * fy + fz * fz);
-        if (fl > 1e-12f) { const float inv = 1.0f / fl; fx *= inv; fy *= inv; fz *= inv; }
-        else { fx = 0.0f; fy = 0.0f; fz = 0.0f; }
-        faceNormals[f * 3 + 0] = fx;
-        faceNormals[f * 3 + 1] = fy;
-        faceNormals[f * 3 + 2] = fz;
-    }
-    for (int s = 0; s < adj->srcCount; ++s) {
-        const int begin = adj->cornerOff[s], end = adj->cornerOff[s + 1];
-        for (int k = begin; k < end; ++k) {
-            const int i = adj->cornerList[k];
-            const int f3 = faceList[k] * 3;
-            const float nx = faceNormals[f3 + 0];
-            const float ny = faceNormals[f3 + 1];
-            const float nz = faceNormals[f3 + 2];
-            float sx = 0.0f, sy = 0.0f, sz = 0.0f;
-            for (int j = begin; j < end; ++j) {
-                const int g3 = faceList[j] * 3;
-                const float gx = faceNormals[g3 + 0];
-                const float gy = faceNormals[g3 + 1];
-                const float gz = faceNormals[g3 + 2];
-                if (nx * gx + ny * gy + nz * gz >= creaseCos) {
-                    sx += gx; sy += gy; sz += gz;
-                }
-            }
-            const float sl = sqrtf(sx * sx + sy * sy + sz * sz);
-            if (sl > 1e-12f) {
-                const float inv = 1.0f / sl;
-                vbo[i].nx = sx * inv; vbo[i].ny = sy * inv; vbo[i].nz = sz * inv;
-            } else {
-                vbo[i].nx = 0.0f; vbo[i].ny = 1.0f; vbo[i].nz = 0.0f;
-            }
-        }
-    }
-}
-
 // slotCount material slots (mat0..mat(slotCount-1)) plus one fallback slot.
 // centerY=false puts the lowest point at y=0 (terrain); centerY=true centers
 // the model vertically (sky dome, which is moved to the camera each frame).
@@ -668,7 +556,7 @@ static void computeCreasedNormalsAdj(Vertex* vbo, const ShadeAdj* adj,
 // skinning math has to see those units.  outCentre (optional, 3 floats)
 // receives the centre (cx, yOff, cz) that was subtracted for the VBO, so the
 // caller can bring the deformed vertices back into the same model space with
-// (deformed - centre) * scale.
+// (p - centre) * scale (since v1.1 fused straight into skinDeformEx).
 // Vertex colour boost (v1.0).  The baked BCH colours are low-contrast pastel
 // tints (mean saturation 0.06..0.30 on land); multiplied raw they barely
 // change the picture.  When a .col table is loaded its RGB is pushed through
@@ -713,19 +601,12 @@ static void vcolBoost(u8* c, int n) {
     }
 }
 
-// Result of the most recent loadObjModel .col lookup (and the saved states
-// for the land and sky dome), shown on the bottom screen so a missing or
-// mismatched colour table is not silent.  0 = no file, 1 = loaded, 2 = wrong size.
-static int g_lastVcolState = 0, g_landVcolState = 0, g_skyVcolState = 0;
-static const char* vcolStateText(int s) {
-    return s == 1 ? "ok" : s == 2 ? "bad size" : "missing";
-}
-
 static bool loadObjModel(Model* m, const char* rel, int slotCount, u32 overlayMask,
                          float scale, bool centerY, Tex* texArray,
                          float** outPos = NULL, int* outPosCount = NULL, u16** outSrc = NULL,
                          float* outCentre = NULL, u32 noVFlipMask = 0,
-                         u32 skipSlotMask = 0) {
+                         u32 skipSlotMask = 0, bool keepOrigin = false,
+                         const float* centre = NULL) {
     memset(m, 0, sizeof(*m));
     m->tex = texArray;
     m->texCount = slotCount;
@@ -846,6 +727,21 @@ static bool loadObjModel(Model* m, const char* rel, int slotCount, u32 overlayMa
     float cx = (mn[0] + mx[0]) * 0.5f;
     float cz = (mn[2] + mx[2]) * 0.5f;
     float yOff = centerY ? (mn[1] + mx[1]) * 0.5f : mn[1];
+    // keepOrigin (v1.5, sky dome): leave the OBJ's own origin alone instead of
+    // centring the bounding box.  The sky dome is authored around raw
+    // (0, 0, 0): its gradient's horizon glow (texture row ~112 of sky.png)
+    // sits at raw y = 0, and the lower cloud ring starts just above it.
+    // Centring Y (centerY) dropped the whole dome by half its height (~50.7
+    // world units at scale 1), which pushed the lower cloud ring below the
+    // horizon (clouds cut off at the sea line, reported in v1.4) and left
+    // only a thin sliver of the upper ring in view.  With the origin kept the
+    // dome is centred on the camera at eye level: the horizon glow sits on
+    // the horizon and the clouds fill 0..22 degrees above it as authored.
+    // v1.8: an explicit raw centre (x, yOff, z) overrides the bounding-box
+    // recentring (the rebuilt land OBJ's bbox includes the far sea sheet, see
+    // kLandCentre); keepOrigin still wins so the sky dome is unaffected.
+    if (centre) { cx = centre[0]; yOff = centre[1]; cz = centre[2]; }
+    if (keepOrigin) { cx = 0.0f; cz = 0.0f; yOff = 0.0f; }
 
     int slots = slotCount + 1;
     int counts[MAX_GROUPS];
@@ -891,8 +787,7 @@ static bool loadObjModel(Model* m, const char* rel, int slotCount, u32 overlayMa
     // tools/bch_vertex_colors.py) - the OBJ format itself has no colour
     // channel.  v1.0: the RGB is boosted in memory by vcolBoost.  A missing
     // file, or one whose length does not match nv, leaves every vertex white
-    // (the shader then multiplies by 1) and is reported by vcolStateText.
-    g_lastVcolState = 0;
+    // (the shader then multiplies by 1).
     u8* vcol = NULL;
     {
         const size_t rl = strlen(rel);
@@ -909,10 +804,8 @@ static bool loadObjModel(Model* m, const char* rel, int slotCount, u32 overlayMa
                     if (clen == (size_t)nv * 4) {
                         vcolBoost(cb, nv);
                         vcol = cb;
-                        g_lastVcolState = 1;
                     } else {
                         free(cb);
-                        g_lastVcolState = 2;
                     }
                 }
             }
@@ -951,9 +844,9 @@ static bool loadObjModel(Model* m, const char* rel, int slotCount, u32 overlayMa
                 out->u = t[ti * 2 + 0];
                 // The 3DS GPU samples v=0 at the LAST row of the texture data
                 // (the bottom PNG row), the same bottom-up convention as OBJ
-                // v, so an OBJ vertex needs no flip: the hardware check
-                // squares (buildAtlasCheck, plain 0..1 coords) show both
-                // ground.png and house.png vertically mirrored, which is
+                // v, so an OBJ vertex needs no flip: a plain 0..1 textured
+                // quad (the setup-menu check squares of older builds) showed
+                // both ground.png and house.png vertically mirrored, which is
                 // exactly what a bottom-up sampler does to a PNG uploaded
                 // row 0 first.  Flipping here (1 - v) mirrored the land's UV
                 // map instead, scattering the atlas tiles across the island.
@@ -1038,77 +931,125 @@ static bool loadObjModel(Model* m, const char* rel, int slotCount, u32 overlayMa
 // ---------------------------------------------------------------------------
 struct Theme {
     u32   clear;       // RGBA8 framebuffer clear colour (0xRRGGBBAA) = horizon haze
-    float skyTint[4];  // multiplies the sky texture (1,1,1,1: colours are baked in)
+    float skyTint[4];  // multiplies the sky backdrop texture (v1.9: white for all
+                       // themes - the strip of gfx/sky.png already carries the colours)
+    float cloudTint[4];// multiplies the cloud layers drawn blended on the dome (v1.4)
+    float starTint[4]; // v1.9: unlit tint of the star field layer (skytrip_hoshi)
+    float horizonGlow[4]; // v1.9: unlit tint of the horizon glow band (Comb11)
+    float bldgEmi[4];  // v1.9: town "light map" - extra emission on the facade atlas
+                       // (land slot 2, gfx/house.png) so towns stay lit after dark
     float lightClr[4];
     float lx, ly, lz;  // direction to the light, view space
     float amb[4], dif[4], spe[4], emi[4];
-    // Gradient for the sky dome.  Row 0 of the 64x128 sky texture is the
-    // zenith, row 64 the horizon and rows 64..127 the haze below the horizon.
-    // Day ignores these and shows gfx/sky.png unmodified.
+    // v1.9: light animation keys from the game's own light file
+    // ("3 - maybe sky gradient.bcres" -> CANM LightAnimation, 120 frames, six
+    // float curves; kLightAnimKeys / sampleLightAnimation): ambient, diffuse,
+    // specular and emissive multipliers at this theme's keyframe (frame 0
+    // Morning, 30 Day, 60 Evening, 90 Night).  setMaterial multiplies
+    // amb/dif/spe/emi by these keys for every time of day, so the amb, dif,
+    // spe and emi values in the table below are stored pre-divided by the key
+    // (base = intended keyframe brightness / key) and the rendered keyframe
+    // brightness stays the tuned value in every theme.
+    float lightMap[4];
+    // Fallback gradient only used when gfx/sky.png cannot be read; normally
+    // the dome textures are sampled straight from that file's strips.
     u8    skyTop[3], skyMid[3], skyHorizon[3];
-    bool  stars;
+    u8    skyCol;      // column of gfx/sky.png sampled for this theme's gradient
+    bool  stars;       // Night carries the full starfield
 };
 
 // The view-space light direction is close to "above and in front", matching
 // the overhead terrain normals so the land stays readable from every angle.
 //
-// The sky dome (mat2) uses gfx/sky.png directly for Day: a 64x128 vertical
-// gradient with the darkest blue at row 0 (zenith), the horizon at row 64
-// (RGB 90,119,147) and a lighter haze toward row 127.  Morning, Evening and
-// Night get their own procedurally built gradient textures in the same
-// layout, so each time of day changes the whole sky instead of only tinting
-// it.  The clear colour is the horizon colour, so rays that pass the edge of
-// the ocean plane at the horizon blend into the dome.
+// v1.9 sky: every theme takes its backdrop from gfx/sky.png, the game's sky
+// gradient file (64 columns x 128 rows of vertical strips: cols 4-11 Day,
+// 20-27 Morning, 32-35 sepia dusk, 36-43 sunset, 52-59 Night, with blend
+// columns between them).  makeSkyGradientTexture copies Theme::skyCol across
+// a 64x128 texture: Day col 4, Morning col 20, Evening col 32 (the sepia
+// strip, which is what the reference Evening screenshot shows), Night col 56.
+// Row 0 of a strip is the zenith, row 64 the horizon, rows 64..127 the haze
+// below it.  The clear colour is the strip's horizon colour (row 64).
+//
+// v1.9 lighting: amb/dif/spe/emi follow the light animation curves of the
+// game's light file (Theme::lightMap, see above).  Night keeps a bright
+// moonlit base plus a warm bldgEmi "light map" on the town facades so the
+// island and its towns stay lit after dark instead of turning black.
 // Order matches TimeChoice: Morning, Day, Evening, Night.
+// Fields: clear, skyTint, cloudTint, starTint, horizonGlow, bldgEmi, lightClr,
+// lx/ly/lz, amb, dif, spe, emi, lightMap, skyTop/Mid/Horizon, skyCol, stars.
 static const Theme kThemes[TIME_COUNT] = {
-    // Morning: cool blue zenith, lilac mid sky, warm peach horizon.
+    // Morning: deep-blue strip (sky.png col 20); cool light, pale clouds
+    // (cloudTint * lightClr = 1.00, 0.90, 0.78), stars faintly visible.
     {
-        RGBA32(255, 196, 150, 255),
+        RGBA32(8, 66, 198, 255),           // sky.png col 20, row 64
         { 1.00f, 1.00f, 1.00f, 1.0f },
+        { 1.00f, 1.00f, 1.00f, 1.0f },
+        { 0.55f, 0.55f, 0.60f, 1.0f },
+        { 0.55f, 0.70f, 0.95f, 1.0f },
+        { 0.05f, 0.04f, 0.03f, 1.0f },
         { 1.00f, 0.90f, 0.78f, 1.0f },
         -0.55f, 0.55f, 0.62f,
-        { 0.42f, 0.38f, 0.40f, 1.0f },
-        { 0.85f, 0.70f, 0.56f, 1.0f },
-        { 0.22f, 0.16f, 0.10f, 1.0f },
-        { 0.09f, 0.07f, 0.06f, 1.0f },
-        {  64, 104, 170 }, { 170, 150, 185 }, { 255, 196, 150 }, false,
+        { 0.494f, 0.447f, 0.471f, 1.0f },   // target / 0.85 (lightMap A)
+        { 0.944f, 0.778f, 0.622f, 1.0f },   // target / 0.90 (lightMap B)
+        { 0.22f, 0.16f, 0.10f, 1.0f },      // target / 1.00 (lightMap C)
+        { 0.10f, 0.078f, 0.067f, 1.0f },    // target / 0.90 (lightMap D)
+        { 0.85f, 0.90f, 1.00f, 0.90f },
+        {   0,  24, 123 }, {   8,  66, 198 }, {  90, 197, 247 }, 20, false,
     },
-    // Day: gfx/sky.png unmodified, white sunlight.
+    // Day: sky.png col 4 strip, white sunlight, bright white clouds, a few
+    // pale stars.
     {
-        RGBA32(90, 119, 147, 255),         // sky.png row 64 (horizon)
+        RGBA32(94, 201, 250, 255),         // sky.png col 4, row 64
         { 1.00f, 1.00f, 1.00f, 1.0f },
+        { 1.00f, 1.00f, 1.00f, 1.0f },
+        { 0.40f, 0.40f, 0.42f, 1.0f },
+        { 0.75f, 0.85f, 0.95f, 1.0f },
+        { 0.00f, 0.00f, 0.00f, 1.0f },
         { 1.00f, 0.98f, 0.92f, 1.0f },
         -0.25f, 0.85f, 0.45f,
         { 0.40f, 0.42f, 0.46f, 1.0f },
         { 0.62f, 0.60f, 0.55f, 1.0f },
         { 0.12f, 0.12f, 0.12f, 1.0f },
         { 0.08f, 0.08f, 0.08f, 1.0f },
-        {  68,  98, 127 }, {  90, 119, 147 }, { 120, 118, 159 }, false,
+        { 1.00f, 1.00f, 1.00f, 1.00f },
+        {  46, 169, 244 }, {  94, 201, 250 }, { 105, 146, 196 }, 4, false,
     },
-    // Evening: indigo zenith, rose mid sky, orange horizon.
+    // Evening: sepia dusk strip (sky.png col 32, matching the reference
+    // Evening screenshot); warm low sun, cream clouds (0.98, 0.71, 0.46).
     {
-        RGBA32(255, 150, 84, 255),
+        RGBA32(158, 141, 90, 255),         // sky.png col 32, row 64
         { 1.00f, 1.00f, 1.00f, 1.0f },
+        { 0.98f, 0.96f, 0.92f, 1.0f },
+        { 0.55f, 0.52f, 0.45f, 1.0f },
+        { 0.90f, 0.74f, 0.48f, 1.0f },
+        { 0.18f, 0.11f, 0.06f, 1.0f },
         { 1.00f, 0.74f, 0.50f, 1.0f },
         -0.65f, 0.45f, 0.60f,
-        { 0.38f, 0.28f, 0.32f, 1.0f },
-        { 0.80f, 0.52f, 0.32f, 1.0f },
-        { 0.24f, 0.14f, 0.06f, 1.0f },
-        { 0.08f, 0.04f, 0.05f, 1.0f },
-        {  52,  58, 134 }, { 190,  98, 150 }, { 255, 150,  84 }, false,
+        { 0.40f, 0.295f, 0.337f, 1.0f },    // target / 0.95 (lightMap A)
+        { 1.067f, 0.693f, 0.427f, 1.0f },   // target / 0.75 (lightMap B)
+        { 0.282f, 0.165f, 0.071f, 1.0f },   // target / 0.85 (lightMap C)
+        { 0.089f, 0.044f, 0.056f, 1.0f },   // target / 0.90 (lightMap D)
+        { 0.95f, 0.75f, 0.85f, 0.90f },
+        { 111, 103, 103 }, { 158, 141, 90 }, { 204, 113, 80 }, 32, false,
     },
-    // Night: navy zenith, deep-blue mid sky, moonlit horizon, with stars and
-    // no cloud ring layers (removed for every theme, see stripSkyCloudLayers).
+    // Night: near-black strip (sky.png col 56); moonlit lighting bright enough
+    // to keep the island readable, grey-white clouds (0.40, 0.41, 0.46),
+    // full starfield and warm town lights on the facades (bldgEmi).
     {
-        RGBA32(34, 48, 96, 255),
+        RGBA32(9, 17, 83, 255),            // sky.png col 56, row 64
         { 1.00f, 1.00f, 1.00f, 1.0f },
-        { 0.46f, 0.52f, 0.90f, 1.0f },
+        { 0.51f, 0.50f, 0.46f, 1.0f },
+        { 1.00f, 1.00f, 1.00f, 1.0f },
+        { 0.20f, 0.26f, 0.46f, 1.0f },
+        { 0.95f, 0.62f, 0.44f, 1.0f },
+        { 0.78f, 0.82f, 1.00f, 1.0f },
         -0.35f, 0.70f, 0.60f,
-        { 0.22f, 0.24f, 0.38f, 1.0f },
-        { 0.26f, 0.30f, 0.48f, 1.0f },
-        { 0.10f, 0.12f, 0.22f, 1.0f },
-        { 0.03f, 0.035f, 0.07f, 1.0f },
-        {   6,  10,  34 }, {  14,  24,  62 }, {  34,  48,  96 }, true,
+        { 2.00f, 2.10f, 2.60f, 1.0f },      // target / 0.20 (lightMap A): moonlit base
+        { 1.30f, 1.35f, 1.65f, 1.0f },      // target / 0.40 (lightMap B)
+        { 0.229f, 0.257f, 0.343f, 1.0f },   // target / 0.70 (lightMap C)
+        { 0.20f, 0.217f, 0.30f, 1.0f },     // target / 0.60 (lightMap D)
+        { 0.20f, 0.40f, 0.70f, 0.60f },
+        {   2,   2,  10 }, {   9,  17,  83 }, {  35,  59, 183 }, 56, true,
     },
 };
 
@@ -1121,16 +1062,54 @@ static u8 lerpByte(u8 a, u8 b, float t) {
     return (u8)(v + 0.5f);
 }
 
-// Builds a 64x128 vertical-gradient sky texture for a theme (same layout and
-// swizzle as a PNG loaded through loadPngTexture: row 0 = zenith, row 64 =
-// horizon, rows 64..127 = below-horizon haze).  Night also gets deterministic
-// star dots above the horizon.  Returns false if the texture cannot be
-// allocated (the caller then keeps the Day sky).
+// Reads gfx/sky.png (the 64x128 sky gradient strip atlas) into a freshly
+// malloc'd RGBA buffer: row 0 is the first PNG row (top/zenith colour of
+// every strip), column x is strip x.  Returns NULL when the file is missing
+// or undecodable; the caller then falls back to the stored theme colours.
+static u8* loadSkyAtlasRgba(int* outW, int* outH) {
+    size_t size = 0;
+    void* fileBuf = loadAsset("gfx/sky.png", false, &size);
+    if (!fileBuf) return NULL;
+    png_image img;
+    memset(&img, 0, sizeof(img));
+    img.version = PNG_IMAGE_VERSION;
+    u8* rgba = NULL;
+    if (png_image_begin_read_from_memory(&img, fileBuf, size)) {
+        img.format = PNG_FORMAT_RGBA;
+        rgba = (u8*)malloc(PNG_IMAGE_SIZE(img));
+        if (rgba && png_image_finish_read(&img, NULL, rgba, 0, NULL)) {
+            if (outW) *outW = (int)img.width;
+            if (outH) *outH = (int)img.height;
+        } else {
+            free(rgba);
+            rgba = NULL;
+        }
+        png_image_free(&img);
+    }
+    free(fileBuf);
+    return rgba;
+}
+
+// Builds the 64x128 backdrop texture for a theme (same layout and swizzle as
+// a PNG loaded through loadPngTexture: row 0 = zenith, row 64 = horizon,
+// rows 64..127 = below-horizon haze).  v1.9: instead of invented colours the
+// texture is one column (Theme::skyCol) of gfx/sky.png - the game's own sky
+// gradient file - replicated across all 64 columns, so the dome's constant
+// u = 0 (clamped) samples the chosen time-of-day strip exactly: Day col 4,
+// Morning col 20, Evening col 32, Night col 56.  The star field is now its
+// own mesh (skytrip_hoshi, slot 4), not baked into the gradient.
+// Falls back to the stored skyTop/skyMid/skyHorizon gradient if sky.png
+// cannot be read.  Returns false if the texture cannot be allocated.
 static bool makeSkyGradientTexture(Tex* out, const Theme* th) {
     memset(out, 0, sizeof(*out));
     const int w = 64, h = 128;
     if (!C3D_TexInit(&out->tex, (u16)w, (u16)h, GPU_RGBA8)) return false;
     u8* dst = (u8*)out->tex.data;
+    int aw = 0, ah = 0;
+    u8* atlas = loadSkyAtlasRgba(&aw, &ah);
+    int col = (int)th->skyCol;
+    if (atlas && (aw < 1 || ah < 1 || col >= aw)) { free(atlas); atlas = NULL; }
+    if (atlas && col < 0) col = 0;
     size_t tilesW = (size_t)(w / 8);
     for (int ty = 0; ty < h; ty += 8) {
         for (int tx = 0; tx < w; tx += 8) {
@@ -1138,7 +1117,11 @@ static bool makeSkyGradientTexture(Tex* out, const Theme* th) {
             for (int py = 0; py < 8; ++py) {
                 int y = ty + py;
                 u8 rowRgb[3];
-                if (y <= 64) {
+                if (atlas) {
+                    int sy = (y * ah) / h;   // 128 rows in the 64x128 atlas
+                    const u8* s = atlas + ((size_t)sy * (size_t)aw + (size_t)col) * 4;
+                    rowRgb[0] = s[0]; rowRgb[1] = s[1]; rowRgb[2] = s[2];
+                } else if (y <= 64) {
                     float t = (float)y / 64.0f;             // 0 zenith .. 1 horizon
                     if (t <= 0.5f) {
                         float k = t * 2.0f;
@@ -1154,30 +1137,18 @@ static bool makeSkyGradientTexture(Tex* out, const Theme* th) {
                     for (int c = 0; c < 3; ++c) rowRgb[c] = lerpByte(th->skyHorizon[c], (u8)(th->skyHorizon[c] * 3 / 5), k);
                 }
                 for (int px = 0; px < 8; ++px) {
-                    int x = tx + px;
-                    u8 r = rowRgb[0], g = rowRgb[1], b = rowRgb[2];
-                    if (th->stars && y < 58) {
-                        // Sparse hashed star field: 2 of 32 texels (~1 in 16)
-                        // above the horizon.
-                        u32 hsh = (u32)x * 374761393u + (u32)y * 668265263u + 0x9e3779b9u;
-                        hsh = (hsh ^ (hsh >> 13)) * 1274126177u;
-                        hsh ^= hsh >> 16;
-                        if ((hsh & 0x1Fu) < 2u) {
-                            u8 br = (u8)(130u + ((hsh >> 8) & 0x7Fu));
-                            r = br; g = br; b = (u8)(br < 235 ? br + 20 : 255);
-                        }
-                    }
                     u8* d = tile + (size_t)morton8(px, py) * 4;
-                    d[0] = 255; // alpha
-                    d[1] = b;   // blue
-                    d[2] = g;   // green
-                    d[3] = r;   // red
+                    d[0] = 255;            // alpha
+                    d[1] = rowRgb[2];      // blue
+                    d[2] = rowRgb[1];      // green
+                    d[3] = rowRgb[0];      // red
                 }
             }
         }
     }
+    if (atlas) free(atlas);
     GSPGPU_FlushDataCache(dst, (u32)w * (u32)h * 4u);
-    C3D_TexSetWrap(&out->tex, GPU_REPEAT, GPU_REPEAT);
+    C3D_TexSetWrap(&out->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     C3D_TexSetFilter(&out->tex, GPU_LINEAR, GPU_LINEAR);
     out->ok = true;
     return true;
@@ -1197,33 +1168,50 @@ static bool g_stereoOk = false;
 static bool g_c3dOk = false;
 
 static Model g_land, g_sky, g_ocean, g_lava;
-static Model g_atlasCheck[2];   // setup-menu corner squares, see buildAtlasCheck
-static bool  buildAtlasCheck(void);   // defined with the renderer
 static Tex   g_texLand[6];
+// v1.8: the Dewford ferry (models/ship.obj from the converted ship.gltf).
+// Slot 0 = gfx/ship_01.png (hull/cabin, opaque), slot 1 = gfx/ship_a_01.png
+// (the flat wake plane around the hull, alpha-tested overlay whose V is
+// scrolled like the ship.json material animation does for Comb3).
+static Model g_ship;
+static Tex   g_texShip[2];
+static const char* const kShipTexFiles[2] = { "gfx/ship_01.png", "gfx/ship_a_01.png" };
 static char  g_landFixNote[64] = "";   // set when the land slots had to be corrected
-static char  g_landDiag[128] = "";     // bottom-screen summary of the land slot state
-// 0/1 = cloud layers (stripped at load, see stripSkyCloudLayers), 2 = Day
-// (gfx/sky.png), 3 = Morning, 4 = Evening, 5 = Night.
-// The dome's mat2 group selects 2..5 by time of day, so the model must be
-// loaded with slotCount = SKY_SLOT_COUNT (not 3, the number of materials in
-// the OBJ): drawModel treats grp.tex >= texCount as "no texture" and falls
-// back to plain white, which turned the whole backdrop into a white void for
-// Morning, Evening and Night.
-#define SKY_SLOT_COUNT 6
+static int   g_landCliffFixCount = 0;  // v1.5: cliff panels remapped by landFixCliffUVs
+// v1.9 sky dome (models/skytrip_sky.obj, built by tools/v19_gltf_sky.py from
+// the full sky set of sky_trip_map.gltf).  Six groups, one per material slot:
+//   0 kumo_yoko_a2 (low side cloud puffs)   -> slot 0 gfx/kumo_yoko_a2.png
+//   1 kumo_yoko_a1 (mid side cloud puffs)   -> slot 1 gfx/kumo_yoko_a1.png
+//   2 kumo_top     (high wispy streaks)     -> slot 2 gfx/hare_kumo_ue.png
+//   3 Comb11       (horizon glow band)      -> slot 3 gfx/horizon.png
+//   4 skytrip_hoshi (star field)            -> slot 4 gfx/star.png
+//   5 sky_test     (opaque gradient dome)   -> slots 5..8 = Day/Morning/Evening/Night
+// Slots 0..4 are alpha-blended by drawSkyClouds (stars first, then clouds,
+// then the horizon glow), slot 5 is the opaque backdrop drawn by drawModel
+// pass 0 and repointed at kSkyTexSlot[time] in renderScene.  The model must
+// be loaded with slotCount = SKY_SLOT_COUNT (9 slots, more than the 6
+// material slots in the OBJ) so drawModel can pick slots 5..8.
+#define SKY_SLOT_COUNT 9
+#define SKY_BACKDROP_SLOT 5
 static Tex   g_texSky[SKY_SLOT_COUNT];
-static int   g_skyBackdropGroup = -1;   // mat2 group of g_sky (the sky gradient)
-static const int kSkyTexSlot[TIME_COUNT] = { 3, 2, 4, 5 };
+static int   g_skyBackdropGroup = -1;   // mat5 group of g_sky (the sky gradient)
+static const int kSkyTexSlot[TIME_COUNT] = { 6, 5, 7, 8 };
 static Tex   g_whiteTex;   // fallback for groups whose PNG failed to load
 
 // Camera-centred ocean plane: a finite sea mesh in the land model cannot
 // reach the horizon, so the sea is a separate grid that follows the camera.
-// The grid reaches well past the far clip plane (2000), so the sea always
-// fills the view down to the horizon instead of ending at a jagged edge where
-// a smaller plane would be cut by the far plane against the sky dome.
-#define OCEAN_HALF  1800.0f   // half extent around the (grid-snapped) camera
-#define OCEAN_STEP   200.0f   // vertex spacing and snap step
-#define OCEAN_TILE    25.0f   // world units per sea_b.png repeat (8 per step)
-#define OCEAN_Y        0.10f  // just above the terrain base (y = 0)
+// The grid reaches past the far clip plane (2000) from anywhere inside one
+// snap cell (OCEAN_HALF - OCEAN_STEP/2 = 2250), so the sea always fills the
+// view down to the horizon instead of ending at a jagged edge where a smaller
+// plane would be cut by the far plane against the sky dome.  v1.5: the tile
+// and the snap step grow with LAND_SCALE (75 units per sea_b repeat, 4
+// repeats per 300-unit step; the step stays a whole number of tiles so the
+// texture cannot swim when the grid snaps), and the grid itself is enlarged
+// so the scaled far-plane margin is kept.
+#define OCEAN_HALF  2400.0f                 // half extent around the (grid-snapped) camera
+#define OCEAN_STEP  (300.0f)                // vertex spacing and snap step
+#define OCEAN_TILE  (25.0f * LAND_SCALE)    // world units per sea_b.png repeat (4 per step)
+#define OCEAN_Y        0.10f                // just above the terrain base (y = 0)
 #define CAMERA_FAR  2000.0f
 
 // Water material shared by the ocean plane and (v22) the inland water drawn
@@ -1250,18 +1238,32 @@ static const float kWaterEmi[4] = { 0.010f, 0.042f, 0.090f, 1.0f };
 // faces keep the atlas art they are mapped to: pale strips, not navy ocean.
 // So v23 only drops the flat sea sheet: landDropSeaSheet (called once after
 // the land is loaded) compacts mat3 in place to the faces that are not part
-// of the sheet and leaves the terrain group (rivers included) exactly as
-// authored.  The VBO keeps its size and every group keeps its contiguous
-// range, so the model stays a pure permutation for buildLandChunks; water
-// chunks (tex 3) are drawn by drawLand with kWater* and sea_b.png, exactly
-// like the ocean.
+// of the sheet.  v1.7 also moved the terrain's ribbon faces on the atlas's
+// light-green strip (u 0.285..0.615, v 0.724..0.812 of ground.png) into the
+// water group as "rivers", so they drew navy with sea_b.png.  That strip is
+// not water: in the atlas it is a light-green grass lane with darker zigzag
+// borders - the map's grass paths (the 394 faces form 8 ribbons, two of them
+// flat at a single height, and they wind between the towns).  On the device
+// the move showed up as "some of the pathways use a blue ocean texture", so
+// v2.0 keeps those faces in the terrain group with their authored atlas UVs
+// and colours, drawn with ground.png.  The water group (tex 3) now holds
+// only the real inland water kept by landDropSeaSheet (lakes, ponds and
+// waterfalls); water chunks are drawn by drawLand with kWater* and sea_b.png,
+// exactly like the ocean.
 // The sheet's height in the VBO is measured at load (landSeaSheetY: the most
-// common vertex height of the water group, since the loader recentres Y);
-// a face is part of the sheet when it lies wholly within -0.05..+0.10 units
-// of that level.  Inland water (lakes, ponds, waterfalls) and the coast
-// edges of the lakes and the Mossdeep shore lie outside that band.
-#define SEA_SHEET_BELOW  0.05f
-#define SEA_SHEET_ABOVE  0.10f
+// common vertex height of the water group, since the loader recentres Y).
+// v1.4: a face is part of the sea sheet when its HIGHEST corner is at or
+// below sheetY + 0.10 (SEA_SHEET_ABOVE).  Up to v1.3 a face was dropped only
+// when all three corners lay within -0.05..+0.10 of the sheet, so 113 sheet
+// faces that bevel/step DOWN from the sheet level (lowest corner 0.06..0.11
+// below sheetY) survived the drop: 19 large, flat, navy triangles at the
+// coastline (up to 31 square units each, e.g. at x -36 z -47 and x 91..108
+// z 45..62) that floated 0.5 units above the ocean plane and showed through
+// as flat navy wedges and patches over the open sea.  Inland water (lakes,
+// ponds, waterfalls: 336 faces, 0.1..1.8 units above the sheet) always rises
+// above the sheet, so "highest corner above sheetY + 0.10" keeps all of it
+// and drops the sheet, its bevels and every low skirt below it.
+#define SEA_SHEET_ABOVE  (0.10f * LAND_SCALE)
 
 // Water texture scroll (v24): the game's own material animation.  The small
 // material-animation BCH exported beside the day and night maps (DAY and
@@ -1277,9 +1279,10 @@ static const float kWaterEmi[4] = { 0.010f, 0.042f, 0.090f, 1.0f };
 // 400 / 30 = 13.33 s = 0.075 repeats per second.  The element targets the
 // material used by sea_b (the ocean and the land's material-3 water), so
 // waterScrollUV below is applied every frame to both the open ocean grid and
-// the land's water chunks; the terrain's river faces keep the static atlas
-// strip (v23).  The texture coordinates are offset, not the geometry, so the
-// camera-snapped ocean grid stays put and the pattern drifts across it.
+// the land's water chunks (the inland water kept by landDropSeaSheet).  The
+// texture coordinates are offset, not
+// the geometry, so the camera-snapped ocean grid stays put and the pattern
+// drifts across it.
 #define WATER_SCROLL_FRAMES 400.0f
 #define WATER_SCROLL_FPS     30.0f
 #define WATER_SCROLL_PER_SEC (WATER_SCROLL_FPS / WATER_SCROLL_FRAMES)   // 0.075 / s
@@ -1317,17 +1320,17 @@ static float g_waterLandGain[3] = { 1.0f, 1.0f, 1.0f };
 // centre, and in v19 the lava surface is built from those same floor
 // triangles (see buildLava), so the lake fills the whole bottom of the crater
 // up to the walls instead of a fixed disc floating in the middle of it.
-#define LAVA_X          (-21.85f)
-#define LAVA_Z          (-25.2744f)
-#define LAVA_Y           9.08f     // lava surface, 0.038 above the crater floor
-#define LAVA_FLOOR_Y     9.045f    // land height at or below which a crater
+#define LAVA_X          (-21.85f * LAND_SCALE)
+#define LAVA_Z          (-25.2744f * LAND_SCALE)
+#define LAVA_Y           (9.08f * LAND_SCALE)     // lava surface, 0.038 above the crater floor (pre-scale)
+#define LAVA_FLOOR_Y     (9.045f * LAND_SCALE)    // land height at or below which a crater
                                    // triangle counts as floor (floor = 9.042)
-#define LAVA_FLOOR_RADIUS 3.0f     // horizontal search radius around the centre
+#define LAVA_FLOOR_RADIUS (3.0f * LAND_SCALE)   // horizontal search radius around the centre
 #define LAVA_EDGE_EXPAND 1.06f     // push the lake edge slightly into the walls
 #define LAVA_MAX_TRIS   96         // cap on floor triangles copied into the lake
 #define LAVA_SEGMENTS   36         // fallback disc when no floor triangles exist
-#define LAVA_FALLBACK_RADIUS 1.32f
-#define LAVA_TILE        2.40f     // world units per texture tile
+#define LAVA_FALLBACK_RADIUS (1.32f * LAND_SCALE)
+#define LAVA_TILE        (2.40f * LAND_SCALE)   // world units per texture tile
 #define LAVA_SCROLL_U    0.070f    // tiles per second (slow drift of the crust)
 #define LAVA_SCROLL_V    0.045f
 static Tex   g_lavaTex;
@@ -1337,13 +1340,16 @@ static float g_lavaTris[LAVA_MAX_TRIS * 6];
 static int   g_lavaTriCount = 0;
 
 static const char* const kLandModelFile = "models/ad45_rs_flight_lati_map_hiru.obj";
-static const char* const kSkyModelFile  = "models/ad45_rs_flight_lati_map_hirusora.obj";
+static const char* const kSkyModelFile  = "models/skytrip_sky.obj";
 static const char* const kLandTexFiles[6] = {
     "gfx/ground.png", "gfx/ground_grass.png", "gfx/house.png",
     "gfx/sea_b.png", "gfx/skytrip_alpha_a.png", "gfx/skytrip_alpha_b.png",
 };
-static const char* const kSkyTexFiles[3] = {
-    "gfx/kumo_yoko_a2.png", "gfx/kumo_yoko_a1.png", "gfx/sky.png",
+// v1.9: slots 0..4 of the sky dome.  Slots 5..8 (the backdrop) are built from
+// gfx/sky.png strips by makeSkyGradientTexture.
+static const char* const kSkyTexFiles[5] = {
+    "gfx/kumo_yoko_a2.png", "gfx/kumo_yoko_a1.png", "gfx/hare_kumo_ue.png",
+    "gfx/horizon.png", "gfx/star.png",
 };
 
 // Land slot 0 is the terrain atlas (gfx/ground.png, 512x512) and slot 2 the
@@ -1461,14 +1467,85 @@ static void appendLandNote(const char* text) {
 // are multiplied by the theme's light colour here, on the CPU, once per draw
 // instead of once per vertex in the shader (v13); the shader only adds and
 // mad's them together.  Alpha (the .w slot) is left unchanged.
+// Light animation (v1.9): the six float curves of the game's own light file
+// ("3 - maybe sky gradient.bcres", CANM LightAnimation, 120 frames, sampled
+// at frames 0/30/60/90/120).  Curves 0..3 drive ambient, diffuse, specular
+// and emissive.  They are stored per theme in Theme::lightMap; this table
+// lets sampleLightAnimation() evaluate them at any frame (the host tests use
+// it to check Theme::lightMap).
+static const float kLightAnimKeys[5][6] = {
+    //  A     B     C     D     E     F      frame
+    { 0.85f, 0.90f, 1.00f, 0.90f, 0.90f, 0.90f },   // 0   Morning
+    { 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f },   // 30  Day
+    { 0.95f, 0.75f, 0.85f, 0.90f, 0.70f, 0.60f },   // 60  Evening
+    { 0.20f, 0.40f, 0.70f, 0.60f, 0.70f, 0.70f },   // 90  Night
+    { 0.85f, 0.90f, 1.00f, 0.90f, 0.90f, 0.90f },   // 120 = frame 0 (loop)
+};
+
+// Linearly interpolated curve values at an animation frame (0..120), the
+// light animation's ambient/diffuse/specular/emissive in out[0..3].
+static void sampleLightAnimation(float frame, float out[4]) {
+    if (frame < 0.0f) frame = 0.0f;
+    if (frame > 120.0f) frame = 120.0f;
+    int k = 0;
+    while (k < 3 && frame > (float)(k + 1) * 30.0f) ++k;
+    float t = (frame - (float)k * 30.0f) / 30.0f;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    for (int c = 0; c < 4; ++c)
+        out[c] = kLightAnimKeys[k][c] + (kLightAnimKeys[k + 1][c] - kLightAnimKeys[k][c]) * t;
+}
+
+// Material setup.  applyLightMap = true (land, ferry, characters) multiplies
+// ambient/diffuse/specular/emissive by the theme's light animation keys
+// (Theme::lightMap) for every time of day; the theme tables store base
+// colours that already compensate for the curve, so the keyframe result is
+// the intended brightness.  Water, lava and effects pass false: they keep
+// their own tuned colours and are only tinted by lightClr.
+static void setMaterialEx(const Theme* th, const float amb[4], const float dif[4],
+                          const float spe[4], const float emi[4], bool applyLightMap) {
+    const float* lc = th->lightClr;
+    const float* lm = applyLightMap ? th->lightMap : NULL;
+    const float a = lm ? lm[0] : 1.0f, d = lm ? lm[1] : 1.0f;
+    const float sp = lm ? lm[2] : 1.0f, e = lm ? lm[3] : 1.0f;
+    C3D_Mtx m;
+    m.r[0].x = amb[0] * lc[0] * a;  m.r[0].y = amb[1] * lc[1] * a;  m.r[0].z = amb[2] * lc[2] * a;  m.r[0].w = amb[3];
+    m.r[1].x = dif[0] * lc[0] * d;  m.r[1].y = dif[1] * lc[1] * d;  m.r[1].z = dif[2] * lc[2] * d;  m.r[1].w = dif[3];
+    m.r[2].x = spe[0] * lc[0] * sp; m.r[2].y = spe[1] * lc[1] * sp; m.r[2].z = spe[2] * lc[2] * sp; m.r[2].w = spe[3];
+    m.r[3].x = emi[0] * lc[0] * e;  m.r[3].y = emi[1] * lc[1] * e;  m.r[3].z = emi[2] * lc[2] * e;  m.r[3].w = emi[3];
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_locMaterial, &m);
+}
+
 static void setMaterial(const Theme* th, const float amb[4], const float dif[4],
                         const float spe[4], const float emi[4]) {
-    const float* lc = th->lightClr;
+    setMaterialEx(th, amb, dif, spe, emi, true);
+}
+
+// Light-map-free variant for water, lava and effects.
+static void setMaterialUnmapped(const Theme* th, const float amb[4], const float dif[4],
+                                const float spe[4], const float emi[4]) {
+    setMaterialEx(th, amb, dif, spe, emi, false);
+}
+
+// Town "light map" (v1.9): ambient/diffuse/specular follow the theme and the
+// light animation, while the emission is the raw Theme::bldgEmi tinted only by
+// lightClr (the emissive curve is divided back out), so lamps and windows stay
+// lit at Night even though the night curve dims emission to 0.6.
+static void setMaterialLamps(const Theme* th) {
+    const float lm3 = th->lightMap[3] > 0.05f ? th->lightMap[3] : 0.05f;
+    const float inv = 1.0f / lm3;
+    const float emi[4] = { th->bldgEmi[0] * inv, th->bldgEmi[1] * inv, th->bldgEmi[2] * inv, th->bldgEmi[3] };
+    setMaterialEx(th, th->amb, th->dif, th->spe, emi, true);
+}
+
+// Like setMaterial but for the unlit sky passes (v1.9): the emissive tint is
+// used as-is, without the theme's lightClr, so the sky.png strip colours and
+// the cloud/star/horizon tints are shown exactly as authored even when the
+// land lighting is dimmed or coloured.
+static void setMaterialRaw(const float emi[4]) {
     C3D_Mtx m;
-    m.r[0].x = amb[0] * lc[0]; m.r[0].y = amb[1] * lc[1]; m.r[0].z = amb[2] * lc[2]; m.r[0].w = amb[3];
-    m.r[1].x = dif[0] * lc[0]; m.r[1].y = dif[1] * lc[1]; m.r[1].z = dif[2] * lc[2]; m.r[1].w = dif[3];
-    m.r[2].x = spe[0] * lc[0]; m.r[2].y = spe[1] * lc[1]; m.r[2].z = spe[2] * lc[2]; m.r[2].w = spe[3];
-    m.r[3].x = emi[0] * lc[0]; m.r[3].y = emi[1] * lc[1]; m.r[3].z = emi[2] * lc[2]; m.r[3].w = emi[3];
+    memset(&m, 0, sizeof(m));
+    m.r[3].x = emi[0]; m.r[3].y = emi[1]; m.r[3].z = emi[2]; m.r[3].w = emi[3];
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_locMaterial, &m);
 }
 
@@ -1527,9 +1604,9 @@ static void drawModel(const Model* m, const C3D_Mtx* view, float tx, float ty, f
     }
 
     if (sky) {
-        // Unlit: the texture is only multiplied by the time-of-day tint.
-        static const float zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        setMaterial(th, zero4, zero4, zero4, th->skyTint);
+        // Unlit: the texture is only multiplied by the time-of-day tint, which
+        // is applied raw (v1.9: the sky.png strip colours are exact).
+        setMaterialRaw(th->skyTint);
     } else {
         setMaterial(th, th->amb, th->dif, th->spe, th->emi);
     }
@@ -1559,10 +1636,10 @@ static void drawModel(const Model* m, const C3D_Mtx* view, float tx, float ty, f
 // every tile whose sphere is outside the view frustum.  The tiling is purely
 // an ordering of the same triangles: no vertex is changed, dropped or
 // duplicated, so everything drawn is pixel-identical to drawing whole groups.
-#define LAND_CHUNK_CELL   24.0f
+#define LAND_CHUNK_CELL   (24.0f * LAND_SCALE)   // 72 at LAND_SCALE 3
 #define LAND_CHUNK_PAD    0.25f   // covers both stereo eyes and rounding
 #define MAX_LAND_CHUNKS   384     // 24-unit tiles need ~306 buckets on the island
-#define LAND_KEY_N        32      // 32x32 cells of 24 units cover +-384 units
+#define LAND_KEY_N        32      // 32x32 cells of 24*LAND_SCALE units cover +-1152 units at scale 3
 
 struct LandChunk {
     int   first;    // first vertex in g_land.vbo
@@ -1589,28 +1666,6 @@ static int landTileKey(const Vertex* a, const Vertex* b, const Vertex* c, float 
     if (tx < 0) tx = 0; else if (tx >= LAND_KEY_N) tx = LAND_KEY_N - 1;
     if (tz < 0) tz = 0; else if (tz >= LAND_KEY_N) tz = LAND_KEY_N - 1;
     return tz * LAND_KEY_N + tx;
-}
-
-// Counts the non-empty (group, tile) buckets the land would produce at the
-// given tile size, so buildLandChunks can pick a size that fits the table
-// before it reorders anything (no triangle may ever be dropped).
-static int landCountTiles(const Model* m, float cell) {
-    static int counts[LAND_KEY_N * LAND_KEY_N];
-    int total = 0;
-    for (int g = 0; g < m->groupCount; ++g) {
-        const Group& grp = m->groups[g];
-        if (grp.count < 3) continue;
-        memset(counts, 0, sizeof(counts));
-        const int tris = grp.count / 3;
-        const Vertex* base = m->vbo + grp.first;
-        for (int t = 0; t < tris; ++t) {
-            const Vertex* v = base + t * 3;
-            counts[landTileKey(&v[0], &v[1], &v[2], cell)]++;
-        }
-        for (int k = 0; k < LAND_KEY_N * LAND_KEY_N; ++k)
-            if (counts[k]) ++total;
-    }
-    return total;
 }
 
 // Fits a sphere around v[0..count-1] (AABB centre and half-diagonal: every
@@ -1666,9 +1721,27 @@ static int buildLandChunks(Model* m) {
     // (doubling the cell until everything fits, at worst one chunk per
     // group) instead of dropping anything.
     float cell = LAND_CHUNK_CELL;
-    while (landCountTiles(m, cell) > MAX_LAND_CHUNKS && cell < 65536.0f) cell *= 2.0f;
+    // v1.5: count the buckets with the very key function used below (the
+    // bounding-box estimate can be a little low once the scaled island makes
+    // more triangles straddle a tile edge), so the chunk table never fills up
+    // and silently drops the last tiles.
     static int counts[LAND_KEY_N * LAND_KEY_N];
     static int cursor[LAND_KEY_N * LAND_KEY_N];
+    for (;;) {
+        int buckets = 0;
+        for (int g = 0; g < m->groupCount; ++g) {
+            const Group& grp = m->groups[g];
+            if (grp.count < 3) continue;
+            const Vertex* base = m->vbo + grp.first;
+            memset(counts, 0, sizeof(counts));
+            for (int t = 0; t < grp.count / 3; ++t) {
+                const Vertex* v = base + t * 3;
+                if (counts[landTileKey(&v[0], &v[1], &v[2], cell)]++ == 0) ++buckets;
+            }
+        }
+        if (buckets <= MAX_LAND_CHUNKS || cell >= 65536.0f) break;
+        cell *= 2.0f;
+    }
     for (int g = 0; g < m->groupCount; ++g) {
         const Group& grp = m->groups[g];
         if (grp.count < 3) continue;
@@ -1788,7 +1861,7 @@ static void drawLand(const C3D_Mtx* view, const Frustum* fr, const Theme* th, in
     setMaterial(th, th->amb, th->dif, th->spe, th->emi);
 
     int boundTex = -2;
-    bool waterMat = false;   // currently bound material is the navy water one
+    int landMat = 0;   // 0 normal, 1 inland-water material, 2 lit town facade (v1.9)
     for (int i = 0; i < g_landChunkCount; ++i) {
         const LandChunk& c = g_landChunks[i];
         if ((int)c.overlay != pass) continue;
@@ -1797,11 +1870,15 @@ static void drawLand(const C3D_Mtx* view, const Frustum* fr, const Theme* th, in
         if (!t || !t->ok) t = &g_whiteTex;
         if (!t->ok) continue;
         // Inland water (v22, see landDropSeaSheet): the land's water chunks
-        // keep the ocean's navy material, so rivers, lakes and ponds match
-        // the sea instead of being lit like terrain.
-        const bool water = (c.tex == 3);
-        if (water != waterMat) {
-            if (water) {
+        // keep the ocean's navy material, so the lakes and ponds match the
+        // sea instead of being lit like terrain.
+        // v1.9 town "light map": the facade atlas (slot 2, gfx/house.png) adds
+        // the theme's bldgEmi to its emission, so town walls and windows stay
+        // lit at Night (warm) and glow faintly at Evening instead of going
+        // black with the rest of the dimmed land.
+        const int matKind = (c.tex == 3) ? 1 : (c.tex == 2 ? 2 : 0);
+        if (matKind != landMat) {
+            if (matKind == 1) {
                 // v25: the kept inland water vertices carry the game's baked
                 // water colour, so kWater* is scaled by its inverse mean
                 // (g_waterLandGain) here: the baked colour modulates around
@@ -1812,49 +1889,218 @@ static void drawLand(const C3D_Mtx* view, const Frustum* fr, const Theme* th, in
                 const float dif[4] = { kWaterDif[0] * g3[0], kWaterDif[1] * g3[1], kWaterDif[2] * g3[2], kWaterDif[3] };
                 const float spe[4] = { kWaterSpe[0] * g3[0], kWaterSpe[1] * g3[1], kWaterSpe[2] * g3[2], kWaterSpe[3] };
                 const float emi[4] = { kWaterEmi[0] * g3[0], kWaterEmi[1] * g3[1], kWaterEmi[2] * g3[2], kWaterEmi[3] };
-                setMaterial(th, amb, dif, spe, emi);
+                setMaterialUnmapped(th, amb, dif, spe, emi);
+            } else if (matKind == 2) {
+                setMaterialLamps(th);
             } else {
                 setMaterial(th, th->amb, th->dif, th->spe, th->emi);
             }
-            waterMat = water;
+            landMat = matKind;
         }
         if (c.tex != boundTex) { C3D_TexBind(0, &t->tex); boundTex = c.tex; }
         C3D_DrawArrays(GPU_TRIANGLES, c.first, c.count);
     }
 }
 
-// Strips the sky dome's cloud ring layers (mat0/mat1) for good and returns
-// the index of the opaque backdrop group (mat2, the only group kept).  Every
-// other group is forced to overlay-only and its vertex count is zeroed, so no
-// cloud triangles can reach the GPU in any theme or on any draw path.  This is
-// structural on purpose: v9's per-theme cloud guard was correct in source and
-// in the compiled binary, yet smooth white alpha-blended rings still appeared
-// over the Night sky on hardware, so the cloud pass is removed entirely.
-static int stripSkyCloudLayers(Model* m) {
-    int backdrop = -1;
-    for (int g = 0; g < m->groupCount; ++g)
-        if (m->groups[g].tex == 2) backdrop = g;
-    for (int g = 0; g < m->groupCount; ++g) {
-        if (g == backdrop) {
-            m->groups[g].overlay = false;
-        } else {
-            m->groups[g].overlay = true;
-            m->groups[g].count = 0;
+// Draws the sky dome's cloud ring layers centred on the camera, right after
+// the opaque backdrop and before the land: mat0 (texture slot 0,
+// gfx/kumo_yoko_a2.png, the upper ring) and mat1 (slot 1, gfx/kumo_yoko_a1.png,
+// the lower ring) are the dome groups other than the backdrop.  Both are
+// RGBA textures whose alpha carries the cloud shape (the RGB of transparent
+// texels is plain white), so they are alpha-blended over the backdrop with no
+// depth test and no depth write: the land, ocean and overlays drawn later
+// cover the part of the rings that hangs behind or below the horizon.
+//
+// History: v8/v9 let the rings reach the GPU and they showed up as white
+// bands (including on Night); v10-v1.3 then stripped them at load
+// (stripSkyCloudLayers zeroed their vertex counts), which left every theme
+// with no clouds at all.  The blended state is now set explicitly here on
+// every call, so the pass cannot inherit the opaque blend of drawModel's
+// pass 0.  The tint is th->cloudTint * th->lightClr (see setMaterial): white
+// by day, warm at morning/evening, dim blue at night.
+static void drawSkyClouds(const Model* m, const C3D_Mtx* view, float tx, float ty, float tz,
+                          const Theme* th) {
+    if (!m->ok) return;
+
+    BufInfo_Init(C3D_GetBufInfo());
+    BufInfo_Add(C3D_GetBufInfo(), m->vbo, sizeof(Vertex), 4, 0x3210);
+
+    C3D_Mtx mv;
+    Mtx_Copy(&mv, view);
+    Mtx_Translate(&mv, tx, ty, tz, true);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_locModelView, &mv);
+
+    // Always passes and never writes depth (the dome is centred on the camera
+    // and would otherwise be clipped by the island); alpha = texture alpha *
+    // tint alpha, straight "src over dst" blending for colour and alpha, no
+    // alpha test so the cloud edges stay soft.
+    C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                   GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+
+    // Unlit: each layer is only multiplied by its own theme tint, applied raw
+    // (setMaterialRaw, v1.9) so the cloud, star and horizon-glow colours are
+    // not dimmed or coloured a second time by the land lightClr.
+    // Draw order: star field (slot 4) first so the clouds pass in front of
+    // it, then the cloud layers (slots 0,1,2), then the horizon glow (slot 3).
+    static const int kOrder[5] = { 4, 0, 1, 2, 3 };
+    for (int oi = 0; oi < 5; ++oi) {
+        const int slot = kOrder[oi];
+        const float* tint = th->cloudTint;
+        if (slot == 4) tint = th->starTint;
+        else if (slot == 3) tint = th->horizonGlow;
+        setMaterialRaw(tint);
+        for (int g = 0; g < m->groupCount; ++g) {
+            if (g == g_skyBackdropGroup) continue;   // opaque backdrop, drawn by drawModel pass 0
+            const Group& grp = m->groups[g];
+            if (grp.tex != slot || grp.count <= 0) continue;
+            Tex* t = (grp.tex >= 0 && grp.tex < m->texCount) ? &m->tex[grp.tex] : NULL;
+            if (!t || !t->ok) continue;              // missing PNG: skip, never draw a white layer
+            C3D_TexBind(0, &t->tex);
+            C3D_DrawArrays(GPU_TRIANGLES, grp.first, grp.count);
         }
     }
-    return backdrop;
+}
+
+// ---------------------------------------------------------------------------
+// Ferry (v1.8)
+// ---------------------------------------------------------------------------
+// The ship OBJ is in raw map units (same as the land OBJ before the engine
+// recentres it).  loadObjModel centres the land on its bounding-box centre
+// (2394.35, -441.7) and y-min -35.3077 and scales by 0.005 * LAND_SCALE, so
+// a raw map point maps to world with the same constants; the ferry uses them
+// to sit exactly at the dock and at Dewford's north shore.
+#define LAND_RAW_CX   2394.35f
+#define LAND_RAW_CY   (-35.3077f)
+#define LAND_RAW_CZ   (-441.7f)
+// v1.8: the rebuilt land OBJ (sky_trip_map.gltf) includes the far worldmap_sea
+// sheet, so its bounding box is wider than the old export's and recentring on
+// it would move the whole island by (-17.9, -6.6) world units against every
+// LAND_SCALE constant (volcano, ocean, flight bounds).  sceneInit therefore
+// passes the old export's centre explicitly (loadObjModel's `centre` argument)
+// so all shared geometry lands on exactly the same world coordinates.
+static const float kLandCentre[3] = { LAND_RAW_CX, LAND_RAW_CY, LAND_RAW_CZ };
+static inline void landRawToWorldXZ(float rx, float rz, float* wx, float* wz) {
+    const float s = 0.005f * LAND_SCALE;
+    *wx = (rx - LAND_RAW_CX) * s;
+    *wz = (rz - LAND_RAW_CZ) * s;
+}
+// Route ends in raw map coordinates: just south of the small dock on the
+// west mainland's south coast (shore at z 4125, x -8300..-8700) and in the
+// water just north of Dewford's north shore (shore at z 10125..10225).
+#define SHIP_DOCK_X       (-8550.0f)
+#define SHIP_DOCK_Z       4380.0f
+#define SHIP_DEWFORD_X    (-8700.0f)
+#define SHIP_DEWFORD_Z    10080.0f
+#define SHIP_TRIP_PERIOD  46.0f   // one full dock -> Dewford -> dock round trip
+#define SHIP_WAKE_SCROLL  0.30f   // ship.json: Comb3 V 0 -> 1 over 100 frames (30 fps)
+#define SHIP_WAKE_MAX     256
+static float g_shipWakeBaseV[SHIP_WAKE_MAX];
+static int   g_shipWakeFirst = 0;
+static int   g_shipWakeCount = 0;
+
+// Appends the wake V scroll to the saved base V of the overlay group (same
+// idea as waterScrollUpdate: base + offset, never accumulating).
+static void shipWakeUpdate(float timeSec) {
+    if (!g_ship.ok || g_shipWakeCount <= 0 || !g_ship.vbo) return;
+    float scroll = fmodf(timeSec * SHIP_WAKE_SCROLL, 1.0f);
+    Vertex* vb = g_ship.vbo + g_shipWakeFirst;
+    // v1.9: ship.json scrolls Comb3's TexCoord0 V from 0 to 1 (glTF +v).  The
+    // converter writes OBJ vt = 1 - glTF v (the engine samples textures
+    // bottom-up), so +v moves the OBJ v DOWN: base - scroll, not + scroll.
+    for (int i = 0; i < g_shipWakeCount; ++i) vb[i].v = g_shipWakeBaseV[i] - scroll;
+    GSPGPU_FlushDataCache(vb, (u32)g_shipWakeCount * (u32)sizeof(Vertex));
+}
+
+// Ferry position and heading at timeSec: dwells at both ends, eases across
+// the strait, turns around at each end, and bobs gently on the sea.
+static void shipPose(float timeSec, float* px, float* py, float* pz, float* yaw) {
+    float ax, az, bx, bz;
+    landRawToWorldXZ(SHIP_DOCK_X, SHIP_DOCK_Z, &ax, &az);
+    landRawToWorldXZ(SHIP_DEWFORD_X, SHIP_DEWFORD_Z, &bx, &bz);
+    float t = fmodf(timeSec, SHIP_TRIP_PERIOD) / SHIP_TRIP_PERIOD;
+    if (t < 0.0f) t += 1.0f;
+    const float D = 0.08f, S = 0.34f;   // first dwell / one crossing
+    float u; bool toB;
+    if (t < D) { u = 0.0f; toB = true; }
+    else if (t < D + S) { float k = (t - D) / S; u = k * k * (3.0f - 2.0f * k); toB = true; }
+    else if (t < 2.0f * D + S) { u = 1.0f; toB = true; }
+    else if (t < 2.0f * D + 2.0f * S) { float k = (t - 2.0f * D - S) / S; u = 1.0f - k * k * (3.0f - 2.0f * k); toB = false; }
+    else { u = 0.0f; toB = false; }
+    *px = ax + (bx - ax) * u;
+    *pz = az + (bz - az) * u;
+    float yawAB = atan2f(bx - ax, bz - az);   // model bow is +Z
+    *yaw = toB ? yawAB : yawAB + 3.14159265f;
+    *py = OCEAN_Y + 0.06f + 0.10f * sinf(timeSec * 1.1f);
+}
+
+// Draws one pass of the ferry at its current route position.  pass 0 = the
+// opaque hull, pass 1 = the blended wake plane; the wake UVs come from
+// shipWakeUpdate, which renderScene calls once per frame.
+static void drawShip(const C3D_Mtx* view, float timeSec, const Theme* th, int pass) {
+    if (!g_ship.ok) return;
+    float px, py, pz, yaw;
+    shipPose(timeSec, &px, &py, &pz, &yaw);
+
+    BufInfo_Init(C3D_GetBufInfo());
+    BufInfo_Add(C3D_GetBufInfo(), g_ship.vbo, sizeof(Vertex), 4, 0x3210);
+    C3D_Mtx mv;
+    Mtx_Copy(&mv, view);
+    Mtx_Translate(&mv, px, py, pz, true);
+    Mtx_RotateY(&mv, yaw, true);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_locModelView, &mv);
+
+    if (pass == 0) {
+        C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+        C3D_AlphaTest(false, GPU_ALWAYS, 0);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    } else {
+        C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
+        C3D_AlphaTest(true, GPU_GREATER, 64);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                       GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+    }
+    setMaterial(th, th->amb, th->dif, th->spe, th->emi);
+
+    for (int g = 0; g < g_ship.groupCount; ++g) {
+        const Group& grp = g_ship.groups[g];
+        if ((int)grp.overlay != pass) continue;
+        if (grp.count <= 0) continue;
+        Tex* t = (grp.tex >= 0 && grp.tex < 2) ? &g_texShip[grp.tex] : NULL;
+        if (!t || !t->ok) t = &g_whiteTex;
+        if (!t->ok) continue;
+        C3D_TexBind(0, &t->tex);
+        C3D_DrawArrays(GPU_TRIANGLES, grp.first, grp.count);
+    }
+}
+
+// Returns the index of the sky dome's opaque backdrop group (v1.9: texture
+// slot SKY_BACKDROP_SLOT = 5, the only dome group loaded with overlay ==
+// false) so renderScene can repoint it at the time-of-day gradient (slots
+// 5..8).  Every other dome group is a cloud/star/horizon layer drawn by
+// drawSkyClouds.  Returns -1 if no group uses the backdrop slot.
+static int findSkyBackdropGroup(const Model* m) {
+    if (!m || !m->ok) return -1;
+    for (int g = 0; g < m->groupCount; ++g)
+        if (m->groups[g].tex == SKY_BACKDROP_SLOT) return g;
+    return -1;
 }
 
 // The flight boundary is invisible on purpose: the ocean stays undisturbed
 // and the boundary only shows itself through the autopilot and the HUD line
 // (`Returning to the island...`) set in source/game.cpp.
 
+// v2.0: flat far-sea horizon fill (see drawOceanHorizon).  Six vertices
+// rebuilt on the CPU every frame in world space.
+static Vertex* g_oceanFillVbo = NULL;
+
 // Builds the ocean grid once: a flat OCEAN_HALF-wide square of quads at
 // local y = 0 (placed at world y = OCEAN_Y by drawOcean), UVs tiling
 // gfx/sea_b.png every OCEAN_TILE units.
 static bool buildOcean(void) {
     memset(&g_ocean, 0, sizeof(g_ocean));
-    int n = (int)(2.0f * OCEAN_HALF / OCEAN_STEP) + 1;   // 19 x 19 vertices
+    int n = (int)(2.0f * OCEAN_HALF / OCEAN_STEP) + 1;   // 17 x 17 vertices (v1.5)
     int tris = (n - 1) * (n - 1) * 2;
     Vertex* vb = (Vertex*)linearAlloc((u32)(tris * 3) * (u32)sizeof(Vertex));
     if (!vb) return false;
@@ -1878,6 +2124,7 @@ static bool buildOcean(void) {
         }
     }
     GSPGPU_FlushDataCache(vb, (u32)(tris * 3) * (u32)sizeof(Vertex));
+    if (!g_oceanFillVbo) g_oceanFillVbo = (Vertex*)linearAlloc(6u * (u32)sizeof(Vertex));
     g_ocean.vbo = vb;
     g_ocean.vboVerts = tris * 3;
     g_ocean.tex = g_texLand;
@@ -1919,17 +2166,42 @@ static void drawOcean(const C3D_Mtx* view, float camX, float camZ, const Theme* 
 
     // Navy water material (kWater*, shared with the inland water chunks since
     // v22; see the note at kWaterAmb).
-    setMaterial(th, kWaterAmb, kWaterDif, kWaterSpe, kWaterEmi);
+    setMaterialUnmapped(th, kWaterAmb, kWaterDif, kWaterSpe, kWaterEmi);
 
     C3D_TexBind(0, &t->tex);
     C3D_DrawArrays(GPU_TRIANGLES, 0, g_ocean.groups[0].count);
 }
 
+// v2.0: flat far-sea horizon fill.  The camera-centred ocean grid spans
+// OCEAN_HALF (2400) around the camera, but the far clip plane (CAMERA_FAR,
+// 2000) cuts the flat sea before the grid edge, about 5 degrees below the
+// true horizon from flight altitude; between the sea's far edge and the sky
+// dome's horizon a band of the clear colour showed through (the "blue void"
+// reported after v1.9).  This pass fills that band with the far ocean's
+// colour: one screen-space quad covering everything below the sea plane's
+// vanishing line (the true horizon), computed from the camera and the
+// projection so it follows pitch, banking and the stereo eye offset.
+//
+// It is drawn right after the sky and before the land, ocean, ferry and
+// characters, with depth test and depth write off, so everything drawn later
+// simply covers it where it exists; it only survives in the band the sea
+// grid cannot reach.  The fill uses g_whiteTex (solid white) with the water
+// material (kWater*, the same as drawOcean) scaled by the mean colour of
+// gfx/sea_b.png, so its flat colour matches the minified sea at the far
+// plane, and its normal is world up (0,1,0), the same normal the sea grid
+// uses, so the lighting terms match the ocean's at any camera angle.
+// v2.0rc: the quad corners are computed in NDC from the vanishing line, then
+// converted to world positions at a fixed view depth, so the draw uses the
+// ordinary view matrix and the scene's own projection (v2.0 swapped the
+// projection uniform to identity for this one draw; that pass left no pixels
+// on hardware even though the geometry was right).
+//
 // Saves the UVs of the land's water group (material 3, kept by
 // landDropSeaSheet) for the v24 sea_b scroll.  Call after buildLandChunks:
 // the tiling permutes the vertices inside the group, so the saved order has
 // to be the final draw order.  Groups larger than WATER_LAND_MAX_VERTS (never
-// the bundled 1347-vertex water group) are simply left static.
+// the bundled 2349-vertex water group: 783 inland water faces) are simply
+// left static.
 static void waterCaptureLandUVs(void) {
     g_waterFirst = 0;
     g_waterCount = 0;
@@ -2120,7 +2392,7 @@ static void drawLava(const C3D_Mtx* view, float timeSec, const Theme* th) {
     const float pulse = 0.88f + 0.12f * sinf(timeSec * 2.1f);
     static const float zero4[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     const float emi[4] = { pulse, 0.95f * pulse, 0.90f * pulse, 1.0f };
-    setMaterial(th, zero4, zero4, zero4, emi);
+    setMaterialUnmapped(th, zero4, zero4, zero4, emi);
 
     C3D_TexBind(0, &g_lavaTex.tex);
     C3D_DrawArrays(GPU_TRIANGLES, 0, g_lava.groups[0].count);
@@ -2397,11 +2669,119 @@ struct Camera {
     C3D_FVec pos, target, up;
 };
 
+static const float kFarWaterMean[3] = { 0.5686f, 0.8941f, 0.9882f };   // sea_b mean 145,228,252
+
+static void drawOceanHorizon(const C3D_Mtx* view, const C3D_Mtx* proj,
+                             const Camera& cam, const Theme* th) {
+    if (!g_oceanFillVbo) {
+        // buildOcean allocates it; retry here in case the heap was full then.
+        g_oceanFillVbo = (Vertex*)linearAlloc(6u * (u32)sizeof(Vertex));
+    }
+    if (!g_oceanFillVbo) return;
+    if (!g_whiteTex.ok) return;
+    // Horizontal forward (the flight camera never looks straight down).
+    float fx = cam.target.x - cam.pos.x, fz = cam.target.z - cam.pos.z;
+    float fl = sqrtf(fx * fx + fz * fz);
+    if (fl < 1e-4f) { fx = 1.0f; fz = 0.0f; fl = 1.0f; }
+    fx /= fl; fz /= fl;
+
+    // Vanishing line of the sea plane: project two sea-plane directions at
+    // infinity, 55 degrees either side of forward, through view then proj.
+    // The horizon is the line through those two NDC points.
+    float px[2], py[2];
+    static const float kYaw[2] = { -0.96f, 0.96f };
+    for (int i = 0; i < 2; ++i) {
+        const float cs = cosf(kYaw[i]), sn = sinf(kYaw[i]);
+        const float dx = fx * cs - fz * sn, dz = fx * sn + fz * cs;
+        const float vx = view->r[0].x * dx + view->r[0].z * dz;
+        const float vy = view->r[1].x * dx + view->r[1].z * dz;
+        const float vz = view->r[2].x * dx + view->r[2].z * dz;
+        const float cx = proj->r[0].x * vx + proj->r[0].y * vy + proj->r[0].z * vz;
+        const float cy = proj->r[1].x * vx + proj->r[1].y * vy + proj->r[1].z * vz;
+        const float cw = proj->r[3].x * vx + proj->r[3].y * vy + proj->r[3].z * vz;
+        if (cw < 1e-4f) return;
+        px[i] = cx / cw;
+        py[i] = cy / cw;
+    }
+    // citro3d's Mtx_PerspTilt rotates the matrix a quarter turn for the 3DS
+    // screens: in clip space the display's UP axis is +x (px) and its RIGHT
+    // axis is -y (py, see clip.y = -x_view * ...).  So the region below the
+    // horizon is the px < line side: parameterise the horizon line by the
+    // horizontal NDC py over [-3, 3] and drop the quad down to px = -3.
+    const float dpy = py[1] - py[0];
+    if (fabsf(dpy) < 1e-4f) return;
+    const float yL = -3.0f, yR = 3.0f, xB = -3.0f;
+    const float xL = px[0] + (px[1] - px[0]) * (yL - py[0]) / dpy;   // horizon at py = -3
+    const float xR = px[0] + (px[1] - px[0]) * (yR - py[0]) / dpy;   // horizon at py = +3
+
+    // v2.0rc: the quad is emitted as ordinary WORLD-space geometry at a fixed
+    // view depth, drawn with the normal view matrix and the scene's own
+    // projection (the v2.0 build swapped the projection uniform to identity
+    // for this one draw, which produced no pixels on hardware).  For an NDC
+    // corner (nx, ny) the view-space point (vx, vy, -d) satisfies
+    //   a0*vx + b0*vy = nx*d + c0*d - e0
+    //   a1*vx + b1*vy = ny*d + c1*d - e1
+    // with a,b,c,e the x,y,z,w of the first two projection rows (c1/e1 carry
+    // the stereo eye shift, so both eyes line up).  The view matrix's rows
+    // are the camera's right/up/back axes in world space, so the world offset
+    // from the eye is vx*row0 + vy*row1 + vz*row2 (vz = -d).  The lighting
+    // normal is world up (0,1,0), the same normal the sea grid uses.
+    const float a0 = proj->r[0].x, b0 = proj->r[0].y, c0 = proj->r[0].z, e0 = proj->r[0].w;
+    const float a1 = proj->r[1].x, b1 = proj->r[1].y, c1 = proj->r[1].z, e1 = proj->r[1].w;
+    const float det = a0 * b1 - a1 * b0;
+    if (fabsf(det) < 1e-9f) return;
+    const float d = 50.0f;   // view depth of the fill plane (near 1 .. far CAMERA_FAR)
+    const float Xx = view->r[0].x, Xy = view->r[0].y, Xz = view->r[0].z;
+    const float Yx = view->r[1].x, Yy = view->r[1].y, Yz = view->r[1].z;
+    const float Zx = view->r[2].x, Zy = view->r[2].y, Zz = view->r[2].z;
+
+    Vertex* vb = g_oceanFillVbo;
+    const float qx[6] = { xL,  xB,  xR,   xR,  xB,  xB };
+    const float qy[6] = { yL,  yL,  yR,   yR,  yL,  yR };
+    for (int i = 0; i < 6; ++i) {
+        const float rhs0 = qx[i] * d + c0 * d - e0;
+        const float rhs1 = qy[i] * d + c1 * d - e1;
+        const float vx = (rhs0 * b1 - rhs1 * b0) / det;
+        const float vy = (a0 * rhs1 - a1 * rhs0) / det;
+        Vertex* v = &vb[i];
+        v->x = cam.pos.x + vx * Xx + vy * Yx - d * Zx;
+        v->y = cam.pos.y + vx * Xy + vy * Yy - d * Zy;
+        v->z = cam.pos.z + vx * Xz + vy * Yz - d * Zz;
+        v->u = 0.0f; v->v = 0.0f;
+        v->nx = 0.0f; v->ny = 1.0f; v->nz = 0.0f;
+        vertexSetWhite(v);
+    }
+    GSPGPU_FlushDataCache(vb, 6u * (u32)sizeof(Vertex));
+
+    BufInfo_Init(C3D_GetBufInfo());
+    BufInfo_Add(C3D_GetBufInfo(), vb, sizeof(Vertex), 4, 0x3210);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_locModelView, view);
+
+    C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+
+    float amb[4], dif[4], spe[4], emi[4];
+    for (int c = 0; c < 3; ++c) {
+        amb[c] = kWaterAmb[c] * kFarWaterMean[c];
+        dif[c] = kWaterDif[c] * kFarWaterMean[c];
+        spe[c] = kWaterSpe[c] * kFarWaterMean[c];
+        emi[c] = kWaterEmi[c] * kFarWaterMean[c];
+    }
+    amb[3] = dif[3] = spe[3] = emi[3] = 1.0f;
+    setMaterialUnmapped(th, amb, dif, spe, emi);
+
+    C3D_TexBind(0, &g_whiteTex.tex);
+    C3D_DrawArrays(GPU_TRIANGLES, 0, 6);
+}
+
 struct SmokePuff {
     float x, y, z, vx, vy, vz, age, life, size, phase;
+    float warm;   // exp(-age * 1.1), decayed once per frame (v1.1)
 };
 struct EmberSpark {
     float x, y, z, vx, vy, vz, age, life, size, phase;
+    float flick;  // 0.82 + 0.18 * sin(age * 37 + phase), updated once per frame (v1.1)
 };
 struct VocQuad {
     int   first, count;
@@ -2425,6 +2805,15 @@ static float vocSmooth(float x) {
     if (x <= 0.0f) return 0.0f;
     if (x >= 1.0f) return 1.0f;
     return x * x * (3.0f - 2.0f * x);
+}
+
+// x^0.75, used instead of powf(x, 0.7) for the smoke growth and ember fade
+// curves (v1.1).  Visually indistinguishable here and two sqrtf instructions
+// instead of a libm powf call per particle per frame.
+static inline float vocPow07(float x) {
+    if (x <= 0.0f) return 0.0f;
+    const float r = sqrtf(x);
+    return r * sqrtf(r);
 }
 
 // Smoke puff mask: a soft white blob whose alpha falls to exactly zero at the
@@ -2478,50 +2867,56 @@ static void vocSpawnPoint(float* ox, float* oz) {
 
 static void vocSmokeSpawn(SmokePuff* p) {
     vocSpawnPoint(&p->x, &p->z);
-    p->y  = LAVA_Y + 0.15f;
-    p->vx = 0.22f + (vocRand() - 0.5f) * 0.16f;   // light wind towards +x
-    p->vz = 0.08f + (vocRand() - 0.5f) * 0.16f;
-    p->vy = 0.95f + 0.55f * vocRand();
+    p->y  = LAVA_Y + 0.15f * LAND_SCALE;
+    p->vx = (0.22f + (vocRand() - 0.5f) * 0.16f) * LAND_SCALE;   // light wind towards +x
+    p->vz = (0.08f + (vocRand() - 0.5f) * 0.16f) * LAND_SCALE;
+    p->vy = (0.95f + 0.55f * vocRand()) * LAND_SCALE;
     p->age = 0.0f;
     p->life = 5.0f + 2.5f * vocRand();
     // Size until the first vocSmokeStep (which recomputes it from age/life).
-    p->size = 0.30f + 0.12f * vocRand();
+    p->size = (0.30f + 0.12f * vocRand()) * LAND_SCALE;
     p->phase = vocRand() * VOC_TAU;
+    p->warm = 1.0f;
 }
 
-static void vocSmokeStep(SmokePuff* p, float dt) {
+static void vocSmokeStep(SmokePuff* p, float dt, float warmDecay) {
     p->age += dt;
+    p->warm *= warmDecay;
     // Buoyant rise towards a terminal speed, then a gentle wind drift with a
     // slow sideways wobble; the puff grows as it rises and cools.
-    p->vy += (1.85f - p->vy) * 0.35f * dt;
-    p->vx += (0.30f + 0.14f * sinf(p->age * 0.8f + p->phase) - p->vx) * 0.40f * dt;
-    p->vz += (0.12f + 0.14f * cosf(p->age * 0.7f + p->phase) - p->vz) * 0.40f * dt;
+    p->vy += (1.85f * LAND_SCALE - p->vy) * 0.35f * dt;
+    p->vx += ((0.30f + 0.14f * sinf(p->age * 0.8f + p->phase)) * LAND_SCALE - p->vx) * 0.40f * dt;
+    p->vz += ((0.12f + 0.14f * cosf(p->age * 0.7f + p->phase)) * LAND_SCALE - p->vz) * 0.40f * dt;
     p->x += p->vx * dt; p->y += p->vy * dt; p->z += p->vz * dt;
     float t = p->age / p->life;
     if (t < 0.0f) t = 0.0f;
     if (t > 1.0f) t = 1.0f;
-    p->size = 0.30f + 1.35f * powf(t, 0.7f);
+    p->size = (0.30f + 1.35f * vocPow07(t)) * LAND_SCALE;
 }
 
 static void vocEmberSpawn(EmberSpark* e) {
     vocSpawnPoint(&e->x, &e->z);
-    e->y  = LAVA_Y + 0.05f;
-    e->vx = 0.15f + (vocRand() - 0.5f) * 0.45f;
-    e->vz = 0.05f + (vocRand() - 0.5f) * 0.45f;
-    e->vy = 2.4f + 2.4f * vocRand();
+    e->y  = LAVA_Y + 0.05f * LAND_SCALE;
+    e->vx = (0.15f + (vocRand() - 0.5f) * 0.45f) * LAND_SCALE;
+    e->vz = (0.05f + (vocRand() - 0.5f) * 0.45f) * LAND_SCALE;
+    e->vy = (2.4f + 2.4f * vocRand()) * LAND_SCALE;
     e->age = 0.0f;
     e->life = 1.1f + 1.3f * vocRand();
-    e->size = 0.07f + 0.09f * vocRand();
+    e->size = (0.07f + 0.09f * vocRand()) * LAND_SCALE;
     e->phase = vocRand() * VOC_TAU;
+    e->flick = 0.82f + 0.18f * sinf(e->phase);
 }
 
 static void vocEmberStep(EmberSpark* e, float dt) {
     e->age += dt;
     // Thrown up fast, slowed by drag and gravity; carried a little by the wind.
-    e->vy += (-0.9f - e->vy * 0.55f) * dt;
-    e->vx += (0.20f - e->vx) * 0.5f * dt;
-    e->vz += (0.08f - e->vz) * 0.5f * dt;
+    e->vy += (-0.9f * LAND_SCALE - e->vy * 0.55f) * dt;
+    e->vx += (0.20f * LAND_SCALE - e->vx) * 0.5f * dt;
+    e->vz += (0.08f * LAND_SCALE - e->vz) * 0.5f * dt;
     e->x += e->vx * dt; e->y += e->vy * dt; e->z += e->vz * dt;
+    // v1.1: the flicker depends only on age/phase, so compute it once here
+    // (shared by both stereo eyes) instead of once per eye in drawVolcanoFx.
+    e->flick = 0.82f + 0.18f * sinf(e->age * 37.0f + e->phase);
 }
 
 // Builds the smoke mask and the shared quad buffer, spawns the pools and
@@ -2540,7 +2935,7 @@ static bool volcanoFxInit(void) {
         float warm = g_smoke[i].life * vocRand();
         while (warm > 0.0f) {
             const float step = (warm > 0.05f) ? 0.05f : warm;
-            vocSmokeStep(&g_smoke[i], step);
+            vocSmokeStep(&g_smoke[i], step, expf(-1.1f * step));
             warm -= step;
         }
     }
@@ -2562,8 +2957,11 @@ static bool volcanoFxInit(void) {
 static void volcanoFxUpdate(float dt) {
     if (!g_vocReady || dt <= 0.0f) return;
     if (dt > 0.05f) dt = 0.05f;
+    // One expf per frame for every puff's warm-glow decay (v1.1) instead of
+    // one expf per puff per stereo eye inside drawVolcanoFx.
+    const float warmDecay = expf(-1.1f * dt);
     for (int i = 0; i < VOLCANO_SMOKE; ++i) {
-        vocSmokeStep(&g_smoke[i], dt);
+        vocSmokeStep(&g_smoke[i], dt, warmDecay);
         if (g_smoke[i].age >= g_smoke[i].life) vocSmokeSpawn(&g_smoke[i]);
     }
     for (int i = 0; i < VOLCANO_EMBERS; ++i) {
@@ -2616,7 +3014,7 @@ static void drawVolcanoFx(const C3D_Mtx* view, const Camera& cam) {
         if (a < 0.004f) continue;
         // Warm glow from the lava while the puff is young, cooling to grey;
         // a little brighter as it thins out high above the crater.
-        const float warm = expf(-p->age * 1.1f);
+        const float warm = p->warm;
         const float g0 = 0.24f + 0.26f * warm + 0.10f * t;
         quads[quadCount].first = n;
         quads[quadCount].count = 6;
@@ -2654,10 +3052,11 @@ static void drawVolcanoFx(const C3D_Mtx* view, const Camera& cam) {
         const float t = e->age / e->life;
         float fade = 1.0f - t;
         if (fade < 0.0f) fade = 0.0f;
-        // Cooling from bright yellow to deep red, with a slight flicker.
-        const float flick = 0.82f + 0.18f * sinf(e->age * 37.0f + e->phase);
+        // Cooling from bright yellow to deep red, with a slight flicker
+        // (vocEmberStep updated e->flick for this frame).
+        const float flick = e->flick;
         const float hot = fade * fade;
-        const float a = 0.95f * powf(fade, 0.7f) * flick;
+        const float a = 0.95f * vocPow07(fade) * flick;
         if (a < 0.01f) continue;
         const float size = e->size * (0.45f + 0.55f * fade);
         eq[eqCount].first = eN;
@@ -2695,12 +3094,25 @@ struct Character {
     Skin    skin;
     AnimSet anim;
     float*  local;     // boneCount * 16 scratch
-    float*  deformed;  // vertexCount * 3 scratch (raw BCH units)
     float*  world;     // vertexCount * 3 scratch (model space after centring/scaling)
     float*  blendFrom; // vertexCount * 3: displayed pose frozen when a clip changes
-    // Normal-smoothing adjacency for characterWritePose (see ShadeAdj and
-    // computeCreasedNormalsAdj); built once from the VBO topology at load.
-    ShadeAdj shade;
+    // v1.1: only source vertices referenced by a VBO corner need skinning
+    // (the rider's hidden Go-Goggles leave ~27% of the trainer OBJ vertices
+    // unused), so skinDeformEx walks this compact list instead of all of them.
+    u16*    usedVerts; // usedCount source vertex indices
+    int     usedCount;
+    // v1.1: skin bone -> AnimBone index of clipBoneFor, rebuilt only when the
+    // clip changes, so skinning no longer runs animFindBone (strcmp scan) for
+    // every bone on every pose.
+    s16*    clipBone;  // boneCount entries
+    const AnimClip* clipBoneFor;
+    bool    clipBoneValid;
+    // v1.3: rest-pose creased normals per source vertex (model space, copied
+    // from the VBO normals loadObjModel built) and the skinned normals of the
+    // current pose (vertexCount * 3 each).  Posing transforms restNrm with
+    // the same skin matrices as the positions instead of rebuilding normals.
+    float*  restNrm;
+    float*  worldNrm;
     float   centre[3]; // raw-space centre subtracted for the VBO
     float   scale;     // raw BCH units -> world units
     float   seatY;     // riders: fixed seat height (see kCharDefs), 0 = Pokemon
@@ -2809,11 +3221,13 @@ struct PerfStats {
     float waitMs;
     float drawMs;
     // v17 CPU breakdown: logic (input, game state, sound/music start),
-    // pose (animation sampling, skinning, normals, VBO write + cache flush)
-    // and hud (bottom-screen text), and inside the pose window the normal
-    // rebuild, the VBO position write and the GSP cache flush.
+    // pose (animation sampling, skinning, VBO write + cache flush) and hud
+    // (bottom-screen text), and inside the pose window the animation
+    // sampling + skinning of positions and normals (skin, v1.3; was the
+    // per-pose normal rebuild, `nrm`, up to v1.2), the VBO write and the GSP
+    // cache flush.
     float logicMs, poseMs, hudMs;
-    float nrmMs, vboMs, flushMs;
+    float skinMs, vboMs, flushMs;
 };
 #define PERF_TICKS_PER_MS (268111856.0f / 1000.0f)   // svcGetSystemTick rate
 static PerfStats g_perf;
@@ -2822,9 +3236,10 @@ static inline float ticksToMs(u64 ticks) {
     return (float)ticks / PERF_TICKS_PER_MS;
 }
 
-// Per-frame tick totals collected inside characterWritePose for the Perf
-// breakdown (reset at the top of every main-loop frame).
-static u64 g_profVboTicks, g_profNrmTicks, g_profFlushTicks;
+// Per-frame tick totals for the Perf breakdown: skin (animation sampling and
+// skinning of positions + normals in characterEvaluate), vbo (the VBO write)
+// and flush (the GSP cache flush), reset at the top of every main-loop frame.
+static u64 g_profSkinTicks, g_profVboTicks, g_profFlushTicks;
 
 static AnimState g_anim[CH_COUNT];
 static float g_attPitch = 0.0f;   // climb/dive attitude, positive = nose up
@@ -2844,9 +3259,9 @@ static bool loadCharacter(Character* c, const CharDef* d) {
     u16* src = NULL;
     c->scale = d->scale;
     c->seatY = d->seatY;
-    // pos is the raw OBJ vertex list: skinLoad/skinDeform work in raw BCH
-    // units, and characterPose converts the deformed result to model space
-    // with (deformed - centre) * scale.
+    // pos is the raw OBJ vertex list: skinLoad/skinDeformEx work in raw BCH
+    // units, and skinDeformEx converts the skinned result to model space
+    // with (p - centre) * scale on the fly.
     if (!loadObjModel(&c->model, d->obj, d->texCount, d->overlayMask, d->scale, true,
                       d->tex, &pos, &nv, &src, c->centre, 0u, d->skipSlotMask)) {
         free(pos);
@@ -2865,75 +3280,123 @@ static bool loadCharacter(Character* c, const CharDef* d) {
     free(pos);
 
     c->local = (float*)malloc((size_t)c->skin.boneCount * 16 * sizeof(float));
-    c->deformed = (float*)malloc((size_t)c->skin.vertexCount * 3 * sizeof(float));
     c->world = (float*)malloc((size_t)c->skin.vertexCount * 3 * sizeof(float));
+    c->worldNrm = (float*)malloc((size_t)c->skin.vertexCount * 3 * sizeof(float));
+    c->restNrm = (float*)calloc((size_t)c->skin.vertexCount * 3, sizeof(float));
     c->blendFrom = (float*)malloc((size_t)c->skin.vertexCount * 3 * sizeof(float));
-    // The normal-smoothing adjacency only depends on the VBO topology
-    // (corner -> source vertex), so it is built once here instead of on every
-    // pose update.
-    const bool adjOk = shadeAdjBuild(&c->shade, c->model.srcIndex, c->model.vboVerts,
-                                     (int)c->skin.vertexCount);
+    c->clipBone = (s16*)malloc((size_t)c->skin.boneCount * sizeof(s16));
+    // Compact list of the source vertices some kept VBO corner references.
+    c->usedVerts = (u16*)malloc((size_t)c->skin.vertexCount * sizeof(u16));
+    u8* seen = (u8*)calloc((size_t)c->skin.vertexCount, 1);
+    if (c->usedVerts && seen) {
+        c->usedCount = 0;
+        for (int i = 0; i < c->model.vboVerts; ++i) {
+            const int s = (int)c->model.srcIndex[i];
+            if (s >= 0 && s < (int)c->skin.vertexCount && !seen[s]) {
+                seen[s] = 1;
+                c->usedVerts[c->usedCount++] = (u16)s;
+            }
+        }
+    }
+    free(seen);
+    // v1.3: the rest-pose creased normals loadObjModel computed for the VBO
+    // (every copy of a shared source vertex carries the same normal) become
+    // the per-source-vertex normals that skinDeformEx deforms with the
+    // positions on every pose.
+    if (c->restNrm) {
+        for (int i = 0; i < c->model.vboVerts; ++i) {
+            const int s = (int)c->model.srcIndex[i];
+            if (s < 0 || s >= (int)c->skin.vertexCount) continue;
+            const Vertex* v = &c->model.vbo[i];
+            c->restNrm[s * 3 + 0] = v->nx;
+            c->restNrm[s * 3 + 1] = v->ny;
+            c->restNrm[s * 3 + 2] = v->nz;
+        }
+        // Source vertices no VBO corner references are never skinned, but an
+        // up normal keeps the buffer free of zero vectors.
+        for (u32 s = 0; s < c->skin.vertexCount; ++s) {
+            float* nr = c->restNrm + (size_t)s * 3;
+            if (nr[0] == 0.0f && nr[1] == 0.0f && nr[2] == 0.0f) nr[1] = 1.0f;
+        }
+    }
     // The animation JSON is optional: without it the model stays in rest pose.
     const char* text = (const char*)loadAsset(d->anim, false, &len);
     if (text) {
         animParseSet(text, (int)len, &c->anim);
         free((void*)text);
     }
-    c->ok = c->local && c->deformed && c->world && c->blendFrom && adjOk;
+    c->ok = c->local && c->world && c->worldNrm && c->restNrm && c->blendFrom &&
+            c->clipBone && c->usedVerts && c->usedCount > 0;
     return c->ok;
 }
 
 // Evaluates `clip` at `frame` and deforms the mesh on the CPU into c->world
-// (model space, per source vertex).  Nothing is written to the VBO yet.
+// (positions) and c->worldNrm (normals), model space, per used source vertex.
+// Nothing is written to the VBO yet.
+// v1.1: the centre/scale conversion to model space is fused into the skinning
+// pass (no raw deformed buffer), the clip-bone map is cached per clip, and
+// only the vertices that some kept VBO corner references are skinned.
+// v1.3: normals are skinned alongside the positions, and the whole call is
+// timed for the Perf line's `skin` figure.
 static bool characterEvaluate(Character* c, const AnimClip* clip, float frame) {
     if (!c->ok) return false;
-    skinPoseLocal(&c->skin, clip, frame, c->local);
-    skinDeform(&c->skin, c->local, c->deformed);
-
-    // The skin outputs raw BCH-space vertices (the units the bone matrices use).
-    // Bring them into the model space of the VBO with the same centre and
-    // scale loadObjModel applied to the rest pose.
-    const float* dp = c->deformed;
-    float* wp = c->world;
-    const float k = c->scale, cx = c->centre[0], cy = c->centre[1], cz = c->centre[2];
-    for (u32 i = 0; i < c->skin.vertexCount; ++i) {
-        wp[i * 3 + 0] = (dp[i * 3 + 0] - cx) * k;
-        wp[i * 3 + 1] = (dp[i * 3 + 1] - cy) * k;
-        wp[i * 3 + 2] = (dp[i * 3 + 2] - cz) * k;
+    const u64 t0 = (u64)svcGetSystemTick();
+    if (clip && (!c->clipBoneValid || c->clipBoneFor != clip)) {
+        for (u32 i = 0; i < c->skin.boneCount; ++i) {
+            const AnimBone* ab = animFindBone(clip, c->skin.bones[i].name);
+            c->clipBone[i] = ab ? (s16)(ab - clip->bones) : (s16)-1;
+        }
+        c->clipBoneFor = clip;
+        c->clipBoneValid = true;
     }
+    skinPoseLocalMapped(&c->skin, clip, frame, c->local, clip ? c->clipBone : NULL);
+    skinDeformEx(&c->skin, c->local, c->world, c->scale, c->centre,
+                 c->usedVerts, c->usedCount, c->restNrm, c->worldNrm);
+    g_profSkinTicks += (u64)svcGetSystemTick() - t0;
     return true;
 }
 
-// Writes c->world into the VBO, optionally blended from a frozen `from` pose
-// (alpha 0 = from, 1 = c->world), recomputes the creased smooth normals and
-// flushes the vertex buffer for the GPU.
+// Writes c->world / c->worldNrm into the VBO, optionally blending the
+// positions from a frozen `from` pose (alpha 0 = from, 1 = c->world; the
+// normals are always the skinned normals of the incoming pose, as before
+// v1.3 when the normals were rebuilt from the blended positions), and flushes
+// the vertex buffer for the GPU.
 static void characterWritePose(Character* c, const float* from, float alpha) {
     Model* m = &c->model;
     const float* wp = c->world;
-    // v17: the three steps below are timed separately for the Perf breakdown
-    // on the bottom screen (nrm / vbo / flush); the ticks only feed that line.
+    const float* wn = c->worldNrm;
+    // v17: the steps below are timed separately for the Perf breakdown on the
+    // bottom screen (vbo / flush); the ticks only feed that line.  v1.3: the
+    // per-pose creased-normal rebuild is gone (normals are skinned), so this
+    // pass writes positions and normals together.
     u64 t0 = (u64)svcGetSystemTick();
-    for (int i = 0; i < m->vboVerts; ++i) {
-        const int s = m->srcIndex[i];
-        const float* ps = wp + s * 3;
-        Vertex* out = &m->vbo[i];
-        if (from) {
+    if (from) {
+        for (int i = 0; i < m->vboVerts; ++i) {
+            const int s = m->srcIndex[i];
+            const float* ps = wp + s * 3;
             const float* fp = from + s * 3;
+            const float* ns = wn + s * 3;
+            Vertex* out = &m->vbo[i];
             out->x = fp[0] + (ps[0] - fp[0]) * alpha;
             out->y = fp[1] + (ps[1] - fp[1]) * alpha;
             out->z = fp[2] + (ps[2] - fp[2]) * alpha;
-        } else {
+            out->nx = ns[0]; out->ny = ns[1]; out->nz = ns[2];
+        }
+    } else {
+        for (int i = 0; i < m->vboVerts; ++i) {
+            const int s = m->srcIndex[i];
+            const float* ps = wp + s * 3;
+            const float* ns = wn + s * 3;
+            Vertex* out = &m->vbo[i];
             out->x = ps[0]; out->y = ps[1]; out->z = ps[2];
+            out->nx = ns[0]; out->ny = ns[1]; out->nz = ns[2];
         }
     }
     u64 t1 = (u64)svcGetSystemTick();
-    computeCreasedNormalsAdj(m->vbo, &c->shade, SMOOTH_CREASE_COS);
-    u64 t2 = (u64)svcGetSystemTick();
     GSPGPU_FlushDataCache(m->vbo, (u32)m->vboVerts * sizeof(Vertex));
-    u64 t3 = (u64)svcGetSystemTick();
+    u64 t2 = (u64)svcGetSystemTick();
     g_profVboTicks   += t1 - t0;
-    g_profNrmTicks   += t2 - t1;
-    g_profFlushTicks += t3 - t2;
+    g_profFlushTicks += t2 - t1;
 }
 
 // Evaluates `clip` at `frame`, deforms the mesh on the CPU and rewrites the
@@ -3138,21 +3601,110 @@ static float landSeaSheetY(const Model* m) {
     return mn + ((float)best + 0.5f) / (float)SEA_BIN;
 }
 
-// True when every corner of the triangle lies within the sea-sheet band
-// around sheetY (a sheet face or one of its small bevels).
-static bool landFaceInSeaSheet(const Vertex* t, float sheetY) {
-    float mn = t[0].y, mx = t[0].y;
-    if (t[1].y < mn) mn = t[1].y; else if (t[1].y > mx) mx = t[1].y;
-    if (t[2].y < mn) mn = t[2].y; else if (t[2].y > mx) mx = t[2].y;
-    return mx <= sheetY + SEA_SHEET_ABOVE && mn >= sheetY - SEA_SHEET_BELOW;
+// True when the triangle is part of the sea sheet: its highest corner is at
+// or below the top of the sheet band (see SEA_SHEET_ABOVE).  How far its
+// other corners dip below the sheet does not matter (v1.4): a face that
+// never rises above the sheet cannot be inland water.
+static bool landFaceIsSeaSheet(const Vertex* t, float sheetY) {
+    float mx = t[0].y;
+    if (t[1].y > mx) mx = t[1].y;
+    if (t[2].y > mx) mx = t[2].y;
+    return mx <= sheetY + SEA_SHEET_ABOVE;
+}
+
+// v1.5: the dumped land OBJ has 40 terrain (mat0) cliff-panel triangles on
+// the south-west coast whose UVs are normalised to the whole atlas (u and v
+// span 0..1 across each small panel), so every panel showed the entire
+// ground.png squashed into a few pixels: the rainbow smear along the cliff
+// edge.  The rest of the coast (666 low steep terrain faces) maps the rock
+// strata band of the atlas (ground.png rows ~140..196, v 0.617..0.727) with
+// v = 0.6147 + 0.0482*y and u advancing 0.0442 per (pre-scale) world unit
+// along the wall.  Those 40 faces are found by their full-atlas UV span
+// (>= 0.5 in u or v; no other terrain face comes close) and remapped in
+// place onto that same band and tiling, in the land's own pre-scale world
+// units, so they match the cliffs around them.  The OBJ on disk is never
+// modified.  Returns the number of remapped faces.
+static int landFixCliffUVs(Model* m) {
+    if (!m || !m->ok || !m->vbo) return 0;
+    const Group* terr = NULL;
+    for (int g = 0; g < m->groupCount; ++g)
+        if (m->groups[g].tex == 0 && !m->groups[g].overlay) { terr = &m->groups[g]; break; }
+    if (!terr || terr->count < 3) return 0;
+    const int first = terr->first, end = terr->first + terr->count;
+    double sx = 0, sz = 0, sxx = 0, sxz = 0, szz = 0;
+    int np = 0, found = 0;
+    for (int i = first; i + 2 < end; i += 3) {
+        const Vertex* t = &m->vbo[i];
+        float u0 = t[0].u, u1 = u0, v0 = t[0].v, v1 = v0;
+        for (int k = 1; k < 3; ++k) {
+            if (t[k].u < u0) u0 = t[k].u;
+            if (t[k].u > u1) u1 = t[k].u;
+            if (t[k].v < v0) v0 = t[k].v;
+            if (t[k].v > v1) v1 = t[k].v;
+        }
+        if (u1 - u0 < 0.5f && v1 - v0 < 0.5f) continue;
+        ++found;
+        for (int k = 0; k < 3; ++k) {
+            const double x = t[k].x / (double)LAND_SCALE, z = t[k].z / (double)LAND_SCALE;
+            sx += x; sz += z; sxx += x * x; sxz += x * z; szz += z * z; ++np;
+        }
+    }
+    if (found == 0 || np == 0) return 0;
+    const double mx = sx / np, mz = sz / np;
+    const double cxx = sxx / np - mx * mx, cxz = sxz / np - mx * mz, czz = szz / np - mz * mz;
+    const double th = 0.5 * atan2(2.0 * cxz, cxx - czz);
+    double dx = cos(th), dz = sin(th);
+    if (dx < 0.0) { dx = -dx; dz = -dz; }
+    int fixed = 0;
+    for (int i = first; i + 2 < end; i += 3) {
+        Vertex* t = &m->vbo[i];
+        float u0 = t[0].u, u1 = u0, v0 = t[0].v, v1 = v0;
+        for (int k = 1; k < 3; ++k) {
+            if (t[k].u < u0) u0 = t[k].u;
+            if (t[k].u > u1) u1 = t[k].u;
+            if (t[k].v < v0) v0 = t[k].v;
+            if (t[k].v > v1) v1 = t[k].v;
+        }
+        if (u1 - u0 < 0.5f && v1 - v0 < 0.5f) continue;
+        for (int k = 0; k < 3; ++k) {
+            const double bx = t[k].x / (double)LAND_SCALE, by = t[k].y / (double)LAND_SCALE;
+            const double bz = t[k].z / (double)LAND_SCALE;
+            t[k].u = (float)(0.0442 * (bx * dx + bz * dz));
+            float vv = (float)(0.6147 + 0.0482 * by);
+            if (vv < 0.615f) vv = 0.615f;
+            if (vv > 0.745f) vv = 0.745f;
+            t[k].v = vv;
+        }
+        ++fixed;
+    }
+    if (fixed > 0) GSPGPU_FlushDataCache(m->vbo, (u32)m->vboVerts * (u32)sizeof(Vertex));
+    return fixed;
 }
 
 // Drops the flat sea sheet from the land's water mesh (mat3, texture slot 3)
-// in place: every face that is not part of the sheet (see landFaceInSeaSheet)
+// in place: every face that is not part of the sheet (see landFaceIsSeaSheet)
 // is kept, in order, at the front of the group (v22); the terrain group is
 // not touched (v23).  Returns true when the water group was found and
 // processed.  Call after loadObjModel (and its slot/UV swap checks) and
 // before buildLandChunks.
+// One corner of the water group during landDropSeaSheet, keyed by position
+// (1/256 world unit) so faces that share a corner are found after sorting.
+typedef struct { int x, y, z, tri; } SeaVert;
+
+static int seaVertCmp(const void* pa, const void* pb) {
+    const SeaVert* a = (const SeaVert*)pa;
+    const SeaVert* b = (const SeaVert*)pb;
+    if (a->x != b->x) return a->x < b->x ? -1 : 1;
+    if (a->y != b->y) return a->y < b->y ? -1 : 1;
+    if (a->z != b->z) return a->z < b->z ? -1 : 1;
+    return a->tri - b->tri;
+}
+
+static int seaSetFind(int* par, int a) {
+    while (par[a] != a) { par[a] = par[par[a]]; a = par[a]; }
+    return a;
+}
+
 static bool landDropSeaSheet(Model* m) {
     if (!m || !m->ok) return false;
     Group* water = NULL;
@@ -3161,23 +3713,84 @@ static bool landDropSeaSheet(Model* m) {
     if (!water || water->count < 3) return false;
 
     const int wFirst = water->first, wEnd = water->first + water->count;
-    // Measure the sheet height once, on the complete water group, so a
-    // second call sees the same level and keeps the same faces.
+    const int tris = (wEnd - wFirst) / 3;
+    // Measure the sheet height once per model, on the complete water group, so
+    // a second call on the same model sees the same level and keeps the same
+    // faces.
     static float g_sheetY = -1e30f;
-    if (g_sheetY < -1e29f) g_sheetY = landSeaSheetY(m);
+    static const Model* g_sheetM = NULL;
+    if (m != g_sheetM) { g_sheetY = landSeaSheetY(m); g_sheetM = m; }
     const float sheetY = g_sheetY;
+
+    // v1.6: the sea sheet is one water mesh (mat3) that bends up along some
+    // coasts.  A handful of its coastal triangles rise above the sheet band
+    // (highest corner more than SEA_SHEET_ABOVE over the sheet); those used to
+    // survive the drop and stood up in the sea as dark navy wedges drawn with
+    // the water material - seen on the south-east island and off the south
+    // coast.  A water triangle belongs to the ocean sheet when any triangle of
+    // its connected mat3 component lies flat on the sheet; such components are
+    // dropped whole.  Real inland water (lakes, ponds, waterfalls) is its own
+    // component with no sheet-level triangle, so it is kept as before.
+    u8* drop = (u8*)calloc((size_t)tris, 1);
+    u8* compSheet = (u8*)calloc((size_t)tris, 1);
+    SeaVert* sv = (SeaVert*)malloc((size_t)tris * 3 * sizeof(SeaVert));
+    int* par = (int*)malloc((size_t)tris * sizeof(int));
+    if (drop && compSheet && sv && par) {
+        int n = 0;
+        for (int t = 0; t < tris; ++t) {
+            const Vertex* v = &m->vbo[wFirst + t * 3];
+            if (landFaceIsSeaSheet(v, sheetY)) drop[t] = 1;
+            par[t] = t;
+            for (int k = 0; k < 3; ++k) {
+                sv[n].x = (int)floorf(v[k].x * 256.0f + 0.5f);
+                sv[n].y = (int)floorf(v[k].y * 256.0f + 0.5f);
+                sv[n].z = (int)floorf(v[k].z * 256.0f + 0.5f);
+                sv[n].tri = t;
+                ++n;
+            }
+        }
+        qsort(sv, (size_t)n, sizeof(SeaVert), seaVertCmp);
+        for (int i = 1; i < n; ++i) {
+            if (sv[i].x == sv[i - 1].x && sv[i].y == sv[i - 1].y && sv[i].z == sv[i - 1].z) {
+                int ra = seaSetFind(par, sv[i].tri), rb = seaSetFind(par, sv[i - 1].tri);
+                if (ra != rb) par[ra] = rb;
+            }
+        }
+        for (int t = 0; t < tris; ++t)
+            if (drop[t]) compSheet[seaSetFind(par, t)] = 1;
+        for (int t = 0; t < tris; ++t)
+            if (compSheet[seaSetFind(par, t)]) drop[t] = 1;
+    } else {
+        // Out of memory: fall back to the height-only rule (sheet faces plus
+        // low bevels), which still leaves the island intact.
+        free(drop); drop = NULL;
+    }
+    free(compSheet);
+    free(sv);
+    free(par);
+
     int wr = wFirst;
-    for (int i = wFirst; i + 2 < wEnd; i += 3) {
-        const Vertex* t = &m->vbo[i];
-        if (landFaceInSeaSheet(t, sheetY)) continue;   // sea sheet
-        if (wr != i) {
-            for (int k = 0; k < 3; ++k) m->vbo[wr + k] = m->vbo[i + k];
+    for (int t = 0; t < tris; ++t) {
+        const Vertex* src = &m->vbo[wFirst + t * 3];
+        const bool isDrop = drop ? drop[t] != 0 : landFaceIsSeaSheet(src, sheetY);
+        if (isDrop) continue;
+        if (wr != wFirst + t * 3) {
+            for (int k = 0; k < 3; ++k) m->vbo[wr + k] = src[k];
         }
         wr += 3;
     }
+    free(drop);
     water->count = wr - wFirst;
     return true;
 }
+
+// Path ribbons (v2.0): the terrain group's 394 ribbon faces sample the
+// light-green grass-lane strip of ground.png (u 0.285..0.615, v 0.724..0.812,
+// a grass path with darker zigzag borders).  v1.7 moved them into the water
+// group as "rivers", which drew the map's paths navy with sea_b.png; they now
+// stay in the terrain group (slot 0, ground.png) with their original UVs,
+// normals and vertex colours, so drawLand renders them with the authored
+// grass-path art.  Nothing is rearranged after landDropSeaSheet.
 
 // Build the flight collision height field from the land model's VBO: every
 // triangle of every group except the water group (texture slot 3 = mat3 /
@@ -3190,7 +3803,7 @@ static void buildLandCollision(const Model* m) {
     if (!m || !m->ok) return;
     for (int g = 0; g < m->groupCount; ++g) {
         const Group& grp = m->groups[g];
-        if (grp.tex == 3) continue;   // water: sea plane + river surfaces
+        if (grp.tex == 3) continue;   // water: inland lakes/ponds kept by landDropSeaSheet
         for (int i = 0; i + 2 < grp.count; i += 3) {
             const Vertex* a = &m->vbo[grp.first + i];
             const Vertex* b = &m->vbo[grp.first + i + 1];
@@ -3263,7 +3876,7 @@ static void sceneInit(void) {
     makeSolidTexture(&g_whiteTex, 255, 255, 255, 255);
     // The terrain atlas (ground.png) is used exactly as authored since v23:
     // the repaint of v20-v22 is gone (see the note above loadPngTexture), so
-    // the town collage, the brown rock fill and the pale river strip render
+    // the town collage, the brown rock fill and the pale path strip render
     // with the game's own art, as in the reference FBX render.  The extra
     // flag argument on the land slots is kept but patches nothing; it is
     // safe for both slots (0 and 2) in case the two files are swapped.
@@ -3285,21 +3898,19 @@ static void sceneInit(void) {
         g_texLand[2] = tmp;
         snprintf(g_landFixNote, sizeof(g_landFixNote), "files swapped");
     }
-    // Sky: slots 0/1 are the cloud layers, slot 2 is the Day sky (gfx/sky.png);
-    // slots 3..5 are the gradients for Morning, Evening and Night.
-    loadPngTexture(&g_texSky[0], kSkyTexFiles[0]);
-    loadPngTexture(&g_texSky[1], kSkyTexFiles[1]);
-    loadPngTexture(&g_texSky[2], kSkyTexFiles[2]);
-    makeSkyGradientTexture(&g_texSky[3], &kThemes[TIME_MORNING]);
-    makeSkyGradientTexture(&g_texSky[4], &kThemes[TIME_EVENING]);
-    makeSkyGradientTexture(&g_texSky[5], &kThemes[TIME_NIGHT]);
-    // The backdrop (mat2) has u = 0 on every vertex: the gradient runs down a
-    // single column.  With REPEAT + LINEAR sampling, u = 0 blends column 63
-    // with column 0 (the far side of the sky atlas, which is the dark night
-    // band in gfx/sky.png), giving a wrong colour and a seam that flickers as
-    // the interpolated u wobbles around 0.  Clamp the backdrop textures so
-    // column 0 is sampled exactly; the cloud layers (0/1) keep REPEAT.
-    for (int i = 2; i < SKY_SLOT_COUNT; ++i) {
+    // Sky (v1.9): slots 0..4 are the cloud layers, horizon glow band and
+    // star field (gfx/kumo_yoko_a2, kumo_yoko_a1, hare_kumo_ue, horizon,
+    // star); slots 5..8 are the backdrop gradients for Day, Morning, Evening
+    // and Night, each copied from a gfx/sky.png strip (see skyCol).
+    for (int i = 0; i < 5; ++i) loadPngTexture(&g_texSky[i], kSkyTexFiles[i]);
+    for (int t = 0; t < TIME_COUNT; ++t)
+        makeSkyGradientTexture(&g_texSky[kSkyTexSlot[t]], &kThemes[t]);
+    // The backdrop (slot 5) has u = 0 on every vertex: the gradient runs down
+    // a single column and the strip is replicated across all 64 columns.
+    // Clamp the backdrop textures so column 0 is sampled exactly; the cloud,
+    // horizon and star layers (0..4) keep REPEAT (kumo_top and the stars tile
+    // their textures across the dome).
+    for (int i = SKY_BACKDROP_SLOT; i < SKY_SLOT_COUNT; ++i) {
         if (!g_texSky[i].ok) continue;
         C3D_TexSetWrap(&g_texSky[i].tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
         C3D_TexSetFilter(&g_texSky[i].tex, GPU_LINEAR, GPU_LINEAR);
@@ -3307,11 +3918,18 @@ static void sceneInit(void) {
 
     // Land: mat4/mat5 (skytrip_alpha_a/b) are transparent overlays.
     // The land OBJ's UVs are used exactly as authored (no V flip): the GPU
-    // samples textures bottom-up just like OBJ v, and the hardware check
-    // squares confirmed it (see loadObjModel).
-    loadObjModel(&g_land, kLandModelFile, 6, (1u << 4) | (1u << 5), 0.005f, false, g_texLand,
-                 NULL, NULL, NULL, NULL, 0xFFFFFFFFu);
-    g_landVcolState = g_lastVcolState;   // v1.0: shown on the bottom screen
+    // samples textures bottom-up just like OBJ v (see loadObjModel).
+    // v1.5: the land is loaded at 0.005 * LAND_SCALE, so the island, its
+    // towns, trees and the volcano are LAND_SCALE times larger against the
+    // player models (which keep CHAR_SCALE) and every world-space constant
+    // that follows LAND_SCALE.
+    loadObjModel(&g_land, kLandModelFile, 6, (1u << 4) | (1u << 5), 0.005f * LAND_SCALE, false, g_texLand,
+                 NULL, NULL, NULL, NULL, 0xFFFFFFFFu, 0, false, kLandCentre);
+    // v1.5: 40 terrain (mat0) cliff panels on the south-west coast carry
+    // full-atlas UVs (the whole ground.png squeezed into each panel, which
+    // showed as a rainbow smear along the cliff edge); remap them onto the
+    // rock-strata band and tiling of the cliffs around them.
+    g_landCliffFixCount = landFixCliffUVs(&g_land);
     // An OBJ whose mat0/mat2 numbers are the other way round (buildings
     // numbered first) would draw the facades on the island; detect that from
     // the face normals and point the two groups at the right slots instead.
@@ -3328,36 +3946,12 @@ static void sceneInit(void) {
     }
     // Water (v22): drop mat3's flat sea sheet (the camera-following ocean
     // plane replaces it out to the horizon) and keep its inland water faces
-    // (lakes, ponds, waterfalls), which are drawn navy with sea_b.png.  The
-    // terrain mesh keeps its own river faces on the authored atlas (v23).
+    // (lakes, ponds, waterfalls), which are drawn navy with sea_b.png.  v2.0:
+    // the terrain's path ribbons (the light-green grass-lane strip of
+    // ground.png) stay in the terrain group instead of being moved into the
+    // water group as v1.7 did; that move drew the paths navy (see the
+    // path-ribbon note above).
     landDropSeaSheet(&g_land);
-    // Bottom-screen diagnostic (printed by printStatusLine): which image ended
-    // up in slot 0 / slot 2 (size, edge detail), how vertical the geometry
-    // drawing with each slot is and how much of that geometry's V range lies
-    // on the facade day row.  Correct is terrain atlas + ~16% walls + ~35%
-    // day-row V in slot 0 and facade atlas + ~57% walls + ~97% day-row V in
-    // slot 2.
-    {
-        const int w0 = (int)(landWallFraction(&g_land, 0) * 100.0f + 0.5f);
-        const int w2 = (int)(landWallFraction(&g_land, 2) * 100.0f + 0.5f);
-        const float f0 = landFacadeRowShare(&g_land, 0);
-        const float f2 = landFacadeRowShare(&g_land, 2);
-        const int v0 = (int)((f0 < 0.0f ? 0.0f : f0) * 100.0f + 0.5f);
-        const int v2 = (int)((f2 < 0.0f ? 0.0f : f2) * 100.0f + 0.5f);
-        // The %s ("rock"/"raw") is kept for the line format: since v23 the
-        // atlas is never repainted, so it always reads "raw".
-        // v1.0: the vertex colour table state is part of the line, so a
-        // missing or wrong-sized .col (silent white terrain colours) shows up.
-        snprintf(g_landDiag, sizeof(g_landDiag),
-                 "  Land v13: s0 %ux%u e%02u w%02d v%02d %s, s2 %ux%u e%02u w%02d v%02d, vcol %s",
-                 g_texLand[0].ok ? (unsigned)g_texLand[0].tex.width : 0u,
-                 g_texLand[0].ok ? (unsigned)g_texLand[0].tex.height : 0u,
-                 (unsigned)g_texLand[0].detail, w0, v0,
-                 g_landEraseDone ? "rock" : "raw",
-                 g_texLand[2].ok ? (unsigned)g_texLand[2].tex.width : 0u,
-                 g_texLand[2].ok ? (unsigned)g_texLand[2].tex.height : 0u,
-                 (unsigned)g_texLand[2].detail, w2, v2, vcolStateText(g_landVcolState));
-    }
     // Reorder the land's triangles into 24-unit tiles and record one bounding
     // sphere per tile for frustum culling in drawLand (v13).  The same
     // triangles end up in the VBO, just grouped by tile; collision is built
@@ -3367,7 +3961,6 @@ static void sceneInit(void) {
     buildLandCollision(&g_land);
     buildOcean();
     buildLava();
-    buildAtlasCheck();
     // Maneuver effects (v14): procedural wind/sparkle/ring masks (optional
     // PNG overrides in gfx/) and the two dynamic vertex buffers.  Failure only
     // disables the effects; the game keeps running without them.
@@ -3376,24 +3969,43 @@ static void sceneInit(void) {
     // buildLava and the spark texture from buildFx, so it is built last.
     volcanoFxInit();
 
-    // Sky dome: mat0/mat1 are the cloud layers, mat2 is the opaque backdrop
-    // (texture slots 2..5 = Day/Morning/Evening/Night, see SKY_SLOT_COUNT).
+    // Sky dome (v1.9): models/skytrip_sky.obj from the full sky set of
+    // sky_trip_map.gltf.  Slots 0..4 (kumo_yoko_a2, kumo_yoko_a1, kumo_top,
+    // horizon glow, stars) are the blended overlay groups (mask bits 0..4);
+    // slot 5 (sky_test) is the opaque backdrop, repointed at slots 5..8
+    // (Day/Morning/Evening/Night, see SKY_SLOT_COUNT) by renderScene.
     // Like the land, the whole dome keeps the OBJ's own V: the 3DS samples
     // textures bottom-up (see loadObjModel), so raw v puts the PNG's first
-    // row (zenith of sky.png / the generated gradients, top of the kumo_yoko
-    // clouds) at the top of the dome.  Flipping the backdrop showed the
-    // below-horizon haze rows in the sky on hardware.
-    loadObjModel(&g_sky, kSkyModelFile, SKY_SLOT_COUNT, (1u << 0) | (1u << 1),
-                 0.008f, true, g_texSky,
-                 NULL, NULL, NULL, NULL, 0xFFFFFFFFu);
-    g_skyVcolState = g_lastVcolState;
-    if (g_landDiag[0]) {
-        const size_t dl = strlen(g_landDiag);
-        snprintf(g_landDiag + dl, sizeof(g_landDiag) - dl, " sky %s", vcolStateText(g_skyVcolState));
+    // row (zenith of sky.png, top of the cloud textures) at the top of the
+    // dome.  The converter already recentres x/z on kLandCentre, so the dome
+    // is concentric with the island; keepOrigin keeps the horizon band at
+    // eye level and scales it with the land (0.008 * LAND_SCALE).
+    loadObjModel(&g_sky, kSkyModelFile, SKY_SLOT_COUNT,
+                 (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4),
+                 0.008f * LAND_SCALE, false, g_texSky,
+                 NULL, NULL, NULL, NULL, 0xFFFFFFFFu, 0, true);
+    // slot 5 is the opaque backdrop drawn by drawModel pass 0; the layers on
+    // slots 0..4 are drawn alpha-blended on top of it by drawSkyClouds in
+    // every theme (stars, then clouds, then the horizon glow).
+    g_skyBackdropGroup = findSkyBackdropGroup(&g_sky);
+
+    // Ferry (v1.8): models/ship.obj + .col converted from the supplied
+    // ship.gltf (raw map units, same UV convention as the land: OBJ v is
+    // used as authored).  Material 1 (the wake plane) is the alpha-tested
+    // overlay group whose V is scrolled by shipWakeUpdate; it is optional, a
+    // missing ship just leaves the ferry out.
+    for (int i = 0; i < 2; ++i) loadPngTexture(&g_texShip[i], kShipTexFiles[i]);
+    if (loadObjModel(&g_ship, "models/ship.obj", 2, (1u << 1), 0.005f * LAND_SCALE, false, g_texShip,
+                     NULL, NULL, NULL, NULL, 0xFFFFFFFFu)) {
+        for (int gi = 0; gi < g_ship.groupCount; ++gi) {
+            const Group& grp = g_ship.groups[gi];
+            if (grp.tex != 1) continue;
+            g_shipWakeFirst = grp.first;
+            g_shipWakeCount = grp.count;
+            if (g_shipWakeCount > SHIP_WAKE_MAX) g_shipWakeCount = SHIP_WAKE_MAX;
+            for (int i = 0; i < g_shipWakeCount; ++i) g_shipWakeBaseV[i] = g_ship.vbo[grp.first + i].v;
+        }
     }
-    // The cloud ring layers are removed from the loaded dome for good (not
-    // drawn in any theme); only the backdrop group remains.
-    g_skyBackdropGroup = stripSkyCloudLayers(&g_sky);
 
     // Skinned characters: OBJ + .skin sidecar (skeleton/weights) + animation JSON.
     for (int i = 0; i < CH_COUNT; ++i) {
@@ -4045,8 +4657,10 @@ static void flightCameraOrbit(const FlightState& f, float attPitch,
 // wobble and looks at the middle of the island.
 static void menuCamera(float t, Camera* c) {
     float a = t * 0.12f;
-    c->pos = FVec3_New(cosf(a) * 150.0f, 72.0f + sinf(a * 0.6f) * 10.0f, sinf(a) * 150.0f);
-    c->target = FVec3_New(0.0f, 6.0f, 0.0f);
+    c->pos = FVec3_New(cosf(a) * 150.0f * LAND_SCALE,
+                       (72.0f + sinf(a * 0.6f) * 10.0f) * LAND_SCALE,
+                       sinf(a) * 150.0f * LAND_SCALE);
+    c->target = FVec3_New(0.0f, 6.0f * LAND_SCALE, 0.0f);
     c->up = FVec3_New(0.0f, 1.0f, 0.0f);
 }
 
@@ -4061,51 +4675,6 @@ static void menuCamera(float t, Camera* c) {
 static void stereoProjection(float iod, C3D_Mtx* out) {
     Mtx_PerspStereoTilt(out, C3D_AngleFromDegrees(50.0f), (float)SCREEN_W / (float)SCREEN_H,
                         1.0f, CAMERA_FAR, iod, STEREO_SCREEN, false);
-}
-
-// ---------------------------------------------------------------------------
-// Hardware check overlay
-// ---------------------------------------------------------------------------
-// Two small lit squares drawn in the setup menu's top corners through the
-// normal model path (same vertex layout, shader, lighting and texture binds
-// as the land): the left square samples texture slot 0 with plain 0..1
-// coordinates, the right square slot 2.  The bottom screen's World: line
-// reads "top corners: L=slot0 R=slot2" in the menu to label them.  On the
-// bundled files the left square shows ground.png (sand, dirt and cliff
-// patches) and the right one house.png (facade rows).  If the island looks
-// wrong while the squares look right, the texture slots themselves are fine
-// and the fault is in how the land's own geometry samples them; if a square
-// shows the other atlas, the GPU-side texture state is at fault.
-static bool buildAtlasCheck(void) {
-    memset(g_atlasCheck, 0, sizeof(g_atlasCheck));
-    Vertex* vb = (Vertex*)linearAlloc(12 * sizeof(Vertex));
-    if (!vb) return false;
-    const float h = 0.85f;   // quad half-size in view units at z = -4.5 (~97 px)
-    static const float kx[6] = { -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f };
-    static const float ky[6] = { -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f };
-    for (int q = 0; q < 2; ++q) {
-        for (int k = 0; k < 6; ++k) {
-            Vertex* v = &vb[q * 6 + k];
-            v->x = kx[k] * h; v->y = ky[k] * h; v->z = 0.0f;
-            v->u = (kx[k] + 1.0f) * 0.5f;
-            v->v = (1.0f - ky[k]) * 0.5f;   // PNG row 0 (top) on the upper vertices
-            v->nx = 0.0f; v->ny = 0.0f; v->nz = 1.0f;
-            vertexSetWhite(v);
-        }
-        Model* m = &g_atlasCheck[q];
-        m->vbo = vb;
-        m->vboVerts = 12;
-        m->tex = g_texLand;
-        m->texCount = 6;
-        m->groups[0].first = q * 6;
-        m->groups[0].count = 6;
-        m->groups[0].tex = (q == 0) ? 0 : 2;
-        m->groups[0].overlay = false;
-        m->groupCount = 1;
-        m->ok = true;
-    }
-    GSPGPU_FlushDataCache(vb, 12 * sizeof(Vertex));
-    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -4357,10 +4926,10 @@ static void drawFlightFx(const C3D_Mtx* view, const Camera& cam, const FlightSta
 }
 
 // Draws one eye of the top-screen scene for the current game state with the
-// given camera and projection: the sky backdrop (cloud rings are stripped at
-// load), the ocean plane, the landmass with its overlays and crater lava
-// pool, the setup-menu check squares in the menu, and the Pokemon with its
-// rider in flight.  `timeSec` drives the lava scroll and pulse and the
+// given camera and projection: the sky backdrop with its alpha-blended cloud
+// rings, the ocean plane, the landmass with its overlays and crater lava
+// pool, and the Pokemon with its rider in flight.  `timeSec` drives the lava
+// scroll and pulse and the
 // sea_b water scroll (v24).  Called once
 // for the left eye and, when stereoscopic 3D is on, again with the
 // right-eye projection.
@@ -4373,9 +4942,10 @@ static void renderScene(const Game* g, const Camera& cam, C3D_Mtx* proj, float t
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_locProjection, proj);
     setLight(th->lx, th->ly, th->lz);
 
-    // Draw order (v16): the sky dome first (depth GPU_ALWAYS, no depth write,
-    // so it never hides anything and cannot be depth-tested against terrain),
-    // then the opaque land chunks, then the ocean.  The ocean used to be
+    // Draw order (v16): the sky dome first (backdrop, then the blended cloud
+    // rings; depth GPU_ALWAYS, no depth write, so it never hides anything and
+    // cannot be depth-tested against terrain), then the opaque land chunks,
+    // then the ocean.  The ocean used to be
     // drawn before the land; drawing it after the land lets the depth test
     // reject the sea hidden under the island before the sea_b tile is sampled
     // (the land's own sea patch is hidden at load, see sceneInit, so nothing
@@ -4384,37 +4954,35 @@ static void renderScene(const Game* g, const Camera& cam, C3D_Mtx* proj, float t
     Frustum fr;
     frustumFromPV(&fr, &view, proj);
 
-    // Sky dome (unlit, no depth writes), centred on the camera.  Only the
-    // backdrop group (mat2) is drawn: the cloud ring layers were stripped at
-    // load (stripSkyCloudLayers), so there is no cloud pass at all.  The
-    // backdrop shows the gradient built for the chosen time of day.
+    // Sky dome (unlit, no depth writes), centred on the camera: first the
+    // opaque backdrop group (mat2, the gradient built for the chosen time of
+    // day), then the two cloud ring layers (mat0/mat1, v1.4) alpha-blended
+    // over it.  Both are drawn before the land and ocean so anything nearer
+    // hides the part of the rings behind or below the horizon.
     if (g_skyBackdropGroup >= 0 && g_skyBackdropGroup < g_sky.groupCount)
         g_sky.groups[g_skyBackdropGroup].tex = kSkyTexSlot[g->timeSel];
     drawModel(&g_sky, &view, cam.pos.x, cam.pos.y, cam.pos.z, th, 0, true);
+    drawSkyClouds(&g_sky, &view, cam.pos.x, cam.pos.y, cam.pos.z, th);
+    // v2.0: flat far-sea fill up to the true horizon (see drawOceanHorizon).
+    drawOceanHorizon(&view, proj, cam, th);
 
     // Sea_b.png scroll (v24, the game's material animation): advance the ocean
     // and the inland water UVs before drawing them, once per frame.
     waterScrollUpdate(timeSec);
+    shipWakeUpdate(timeSec);
 
     // Opaque landmass (frustum-culled tile chunks, sunken coastal skirt and
     // all), then the open ocean out to the horizon depth-tested against it.
     drawLand(&view, &fr, th, 0);
     drawOcean(&view, cam.pos.x, cam.pos.z, th);
+    // Dewford ferry (v1.8): opaque hull over the ocean, wake plane below.
+    drawShip(&view, timeSec, th, 0);
 
     // Transparent land overlay layers (alpha-tested/blended over the scene).
     drawLand(&view, &fr, th, 1);
+    drawShip(&view, timeSec, th, 1);
     // Glowing lava pool inside the volcano crater, above the crater floor.
     drawLava(&view, timeSec, th);
-
-    // Setup menu only: the two hardware check squares in the top corners
-    // (left = land slot 0, right = land slot 2), see buildAtlasCheck.
-    if (g->state != APP_FLYING && g_atlasCheck[0].ok && g_atlasCheck[1].ok) {
-        C3D_Mtx ident;
-        memset(&ident, 0, sizeof(ident));
-        ident.r[0].x = 1.0f; ident.r[1].y = 1.0f; ident.r[2].z = 1.0f; ident.r[3].w = 1.0f;
-        drawModel(&g_atlasCheck[0], &ident, -2.60f, 1.15f, -4.5f, th, 0, false);
-        drawModel(&g_atlasCheck[1], &ident,  2.60f, 1.15f, -4.5f, th, 0, false);
-    }
 
     // Player and Pokemon, only while flying.  The setup menu is a pure
     // 2D menu on the bottom screen over the slowly orbiting scenery; the
@@ -4491,7 +5059,7 @@ static int formatCharacterLines(const Game* g, char lines[][GAME_HUD_COLS + 1]) 
              r.ok ? clipShortName(&r.anim, &g_anim[riderId]) : "-");
     // Build stamp visible during flight (the setup menu's World: line carries
     // the same tag), so a stale .3dsx copied to the SD card is easy to spot.
-    snprintf(lines[2], GAME_HUD_COLS + 1, "  Build: 3D v1.0   seat %.2f (fixed)", r.seatY);
+    snprintf(lines[2], GAME_HUD_COLS + 1, "  Build: 3D v2.0   seat %.2f (fixed)", r.seatY);
     return 3;
 }
 
@@ -4516,8 +5084,8 @@ static int formatPerfLines(char lines[][GAME_HUD_COLS + 1]) {
              g_perf.fps, g_perf.cpuMs, g_perf.waitMs, g_perf.drawMs);
     snprintf(lines[1], GAME_HUD_COLS + 1, " logic%5.1f pose%5.1f hud%5.1f ms",
              g_perf.logicMs, g_perf.poseMs, g_perf.hudMs);
-    snprintf(lines[2], GAME_HUD_COLS + 1, " nrm%5.1f vbo%5.1f flush%5.1f",
-             g_perf.nrmMs, g_perf.vboMs, g_perf.flushMs);
+    snprintf(lines[2], GAME_HUD_COLS + 1, " skin%5.1f vbo%5.1f flush%5.1f",
+             g_perf.skinMs, g_perf.vboMs, g_perf.flushMs);
     return 3;
 }
 
@@ -4544,6 +5112,21 @@ static const u8* g_hudFont = NULL;
 #define HUD_SCREEN_STRIDE 240       // framebuffer is stored column-major (240 px)
 #define HUD_FG_COLOR 0xC618u        // console colour 7: RGB565(192,192,192)
 #define HUD_BG_COLOR 0x0000u        // console colour 0: black
+// v1.1: full-screen clear needed on the next redraw (e.g. after the setup
+// menu used the console).  v1.3: row-level diffing - the text of the last
+// redraw is kept so rows whose text did not change are not redrawn at all,
+// and only the rows that do change are cleared across the full screen width.
+static char g_hudPrevText[HUD_ROWS][GAME_HUD_COLS + 1];
+static int  g_hudPrevRows = 0;
+static bool g_hudPrevValid = false;
+static bool g_hudFullClear = true;
+// v1.3: prebuilt glyph bitmaps, 8 u64 per character: entry [c] holds the 8
+// pixels of glyph column c packed as eight RGB565 values in framebuffer order
+// (column-major: the 8 pixels of one glyph column are contiguous), so a glyph
+// is 8 aligned 64-bit stores instead of 64 conditional 16-bit stores.
+static u64 g_hudGlyphBits[256][8];
+// Distance between two framebuffer columns in u64 units (240 u16 = 30 u64).
+#define HUD_COL_U64 (HUD_SCREEN_STRIDE * sizeof(u16) / sizeof(u64))
 
 static void hudInit(void) {
     const PrintConsole* pc = consoleGetDefault();
@@ -4551,6 +5134,19 @@ static void hudInit(void) {
         pc->windowWidth >= GAME_HUD_COLS) {
         g_hudFb = pc->frameBuffer;
         g_hudFont = pc->font.gfx;
+        // Build the packed glyph bitmaps from the console font: font byte
+        // b[7] is the top pixel row, and in the column-major framebuffer the
+        // 8 pixels of one glyph column run top (lowest address) to bottom.
+        for (int ch = 0; ch < 256; ++ch) {
+            const u8* b = g_hudFont + (size_t)ch * 8;
+            for (int i = 0; i < 8; ++i) {
+                const u8 mask = (u8)(0x80u >> i);
+                u64 w = 0;
+                for (int k = 0; k < 8; ++k)
+                    if (b[7 - k] & mask) w |= (u64)HUD_FG_COLOR << (16 * k);
+                g_hudGlyphBits[ch][i] = w;
+            }
+        }
     }
 }
 
@@ -4560,49 +5156,136 @@ static void hudClear(void) {
     memset(g_hudFb, 0, (size_t)HUD_PIXELS * sizeof(u16));
 }
 
-// One 8x8 glyph, replicated from libctru's consoleDrawChar: the bottom-screen
-// framebuffer is column-major, pixel (x, y) sits at x * 240 + (239 - y), and
-// the glyph font stores one byte per pixel row (b[7] is the top row).
-static void hudGlyph(int col, int row, u8 ch) {
-    const u8* b = g_hudFont + (size_t)ch * 8;
-    u16* p = &g_hudFb[(col * 8) * HUD_SCREEN_STRIDE + (239 - (row * 8 + 7))];
-    u8 mask = 0x80;
-    for (int i = 0; i < 8; ++i) {
-        p[0] = (b[7] & mask) ? HUD_FG_COLOR : HUD_BG_COLOR;
-        p[1] = (b[6] & mask) ? HUD_FG_COLOR : HUD_BG_COLOR;
-        p[2] = (b[5] & mask) ? HUD_FG_COLOR : HUD_BG_COLOR;
-        p[3] = (b[4] & mask) ? HUD_FG_COLOR : HUD_BG_COLOR;
-        p[4] = (b[3] & mask) ? HUD_FG_COLOR : HUD_BG_COLOR;
-        p[5] = (b[2] & mask) ? HUD_FG_COLOR : HUD_BG_COLOR;
-        p[6] = (b[1] & mask) ? HUD_FG_COLOR : HUD_BG_COLOR;
-        p[7] = (b[0] & mask) ? HUD_FG_COLOR : HUD_BG_COLOR;
-        mask >>= 1;
-        p += HUD_SCREEN_STRIDE;
-    }
+// Clears one 8-pixel-tall text row across the full 320-pixel width of the
+// column-major framebuffer (v1.1's hudClearRows only zeroed the first
+// framebuffer column of every 8-pixel text cell, leaving the other 7 behind).
+// The 8 pixels of a row inside one framebuffer column are contiguous and the
+// address is 16-byte aligned, so two 64-bit stores per column suffice.
+static void hudClearRow(int row) {
+    if (row < 0 || row >= HUD_ROWS) return;
+    u64* q = (u64*)&g_hudFb[HUD_SCREEN_STRIDE - (row + 1) * 8];
+    for (int x = 0; x < 320; ++x, q += HUD_COL_U64) { q[0] = 0; q[1] = 0; }
 }
 
-static void hudText(int row, const char* s) {
+// The setup menu prints through the console; make the next flight HUD redraw
+// clear the whole bottom screen once so no menu text survives underneath it.
+static void hudQueueFullClear(void) {
+    g_hudFullClear = true;
+}
+
+// One 8x8 glyph from the prebuilt bitmap table: 8 aligned 64-bit stores, one
+// per glyph column, at the same framebuffer addresses as v1.1's hudGlyph
+// (column-major: pixel (x, y) sits at x * 240 + (239 - y); the glyph's top
+// pixel row is at offset 240 - (row + 1) * 8).
+static void hudGlyph(int col, int row, u8 ch) {
+    u64* q = (u64*)&g_hudFb[(col * 8) * HUD_SCREEN_STRIDE + (HUD_SCREEN_STRIDE - (row + 1) * 8)];
+    const u64* g = g_hudGlyphBits[ch];
+    for (int i = 0; i < 8; ++i) q[i * HUD_COL_U64] = g[i];
+}
+
+// Clears one text row and draws `s` into it (spaces are skipped: the row was
+// just cleared, and anything past the end of `s` is cleared too).
+static void hudDrawRow(int row, const char* s) {
     if (row < 0 || row >= HUD_ROWS) return;
-    for (int c = 0; c < GAME_HUD_COLS && s[c]; ++c) hudGlyph(c, row, (u8)s[c]);
+    hudClearRow(row);
+    for (int c = 0; c < GAME_HUD_COLS && s[c]; ++c)
+        if (s[c] != ' ') hudGlyph(c, row, (u8)s[c]);
+}
+
+// v1.8: lower-screen map strip, after the original Soaring lower layout
+// (skytrip_lower.bclyt: RootPane 320x240, picture "map" 320x240, picture
+// "hero" 30x30 centred at 0,0).  That layout is a CGFX/BCLYT file for the
+// game's own 2D engine and the map bitmap it names is not stored in a usable
+// form, so the engine's text HUD re-creates the same idea with the glyphs it
+// already draws: a map centred on the player with the player's marker ('@')
+// always at the middle of the strip.  The strip is 40 glyph columns by 4
+// rows (the console rows the text HUD leaves free) and one cell is
+// HUD_MAP_CELL (28) world units, so it spans +-560 units in X and +-56 in Z
+// around the player - deliberately inside the +-576-unit collision grid the
+// heights come from.  Each cell samples
+// the land height field: ' ' water, '.' land, '^' high ground (>= 60), and
+// the ferry 'F' while it is inside the strip.
+#define HUD_MAP_ROWS 4
+#define HUD_MAP_CELL 28.0f
+static int formatMapLines(const Game* g, float timeSec, char lines[][GAME_HUD_COLS + 1]) {
+    const FlightState& f = g->flight;
+    int px = (int)floorf(f.x / HUD_MAP_CELL);
+    int pz = (int)floorf(f.z / HUD_MAP_CELL);
+    float sx, sy, sz, syaw;
+    shipPose(timeSec, &sx, &sy, &sz, &syaw);
+    (void)sy; (void)syaw;
+    int fx = (int)floorf(sx / HUD_MAP_CELL), fz = (int)floorf(sz / HUD_MAP_CELL);
+    const int cols = GAME_HUD_COLS, rows = HUD_MAP_ROWS;
+    const int cc = cols / 2, cr = rows / 2;   // hero cell, centred like "hero" in the layout
+    for (int r = 0; r < rows; ++r) {
+        // Row 0 is the northern edge (+Z) so the map reads with north up.
+        int cz = pz + (cr - r);
+        for (int c = 0; c < cols; ++c) {
+            int cx = px + (c - cc);
+            char ch = ' ';
+            if (c == cc && r == cr) ch = '@';
+            else if (cx == fx && cz == fz) ch = 'F';
+            else {
+                float wx = ((float)cx + 0.5f) * HUD_MAP_CELL;
+                float wz = ((float)cz + 0.5f) * HUD_MAP_CELL;
+                // The height grid stops at +-WORLD_HALF_EXTENT; beyond it the
+                // lookup would clamp to the edge cell, so treat it as open sea.
+                if (fabsf(wx) <= WORLD_HALF_EXTENT && fabsf(wz) <= WORLD_HALF_EXTENT) {
+                    float h = World_TerrainHeight(wx, wz);
+                    if (h > 0.0f) ch = h >= 60.0f ? '^' : '.';
+                }
+            }
+            lines[r][c] = ch;
+        }
+        lines[r][cols] = '\0';
+    }
+    return rows;
 }
 
 // Draws the flight HUD (game lines, then the character status and the perf
-// readout) into the bottom framebuffer and flushes it to the GPU once.
-static void drawFlightHud(const Game* g) {
+// readout) into the bottom framebuffer and flushes it to the GPU once.  Rows
+// whose text matches the previous redraw are left alone (v1.3).
+static void drawFlightHud(const Game* g, float timeSec) {
     if (!g_hudFb || !g_hudFont) {
         Game_DrawFlight(g);
         printCharacterLine(g);
         printPerfLine();
         return;
     }
-    char lines[GAME_HUD_MAX_LINES][GAME_HUD_COLS + 1];
+    char lines[HUD_ROWS][GAME_HUD_COLS + 1];
+    memset(lines, 0, sizeof(lines));
     int n = Game_FormatFlight(g, lines, GAME_HUD_MAX_LINES);
     if (n + 6 <= GAME_HUD_MAX_LINES) {
         n += formatCharacterLines(g, &lines[n]);
         n += formatPerfLines(&lines[n]);
     }
-    hudClear();
-    for (int i = 0; i < n; ++i) hudText(i, lines[i]);
+    // v1.8: the map strip lives in the four free console rows at the bottom
+    // of the lower screen (see formatMapLines).
+    if (n <= HUD_ROWS - HUD_MAP_ROWS) {
+        int base = HUD_ROWS - HUD_MAP_ROWS;
+        while (n < base) { lines[n][0] = '\0'; ++n; }
+        n += formatMapLines(g, timeSec, &lines[base]);
+    }
+    if (g_hudFullClear) {
+        hudClear();
+        g_hudFullClear = false;
+        g_hudPrevValid = false;
+    }
+    const int prevRows = g_hudPrevValid ? g_hudPrevRows : 0;
+    const int maxRows = n > prevRows ? n : prevRows;
+    for (int i = 0; i < maxRows; ++i) {
+        if (i >= n) {
+            // Row is no longer used: clear the glyphs of the previous redraw.
+            hudClearRow(i);
+            g_hudPrevText[i][0] = '\0';
+        } else if (!g_hudPrevValid || strcmp(g_hudPrevText[i], lines[i]) != 0) {
+            hudDrawRow(i, lines[i]);
+            memcpy(g_hudPrevText[i], lines[i], (size_t)GAME_HUD_COLS + 1);
+            g_hudPrevText[i][GAME_HUD_COLS] = '\0';
+        }
+    }
+    g_hudPrevRows = n;
+    g_hudPrevValid = true;
     // One cache flush for the whole bottom framebuffer (153,600 bytes); this
     // replaces the printf console's per-line gfxFlushBuffers() in flight.
     GSPGPU_FlushDataCache(g_hudFb, (u32)(HUD_PIXELS * sizeof(u16)));
@@ -4611,18 +5294,15 @@ static void drawFlightHud(const Game* g) {
 static void printStatusLine(const Game* g) {
     // Spell out which stage of the 3D setup failed, so the bottom screen shows
     // at a glance whether a blank top screen is a missing file or a GPU issue.
-    // The setup menu also carries the two hardware check squares described at
-    // buildAtlasCheck, so the bottom screen names them.
-    const char* world = "3D v1.0   top corners: L=slot0 R=slot2";
+    const char* world = "3D v2.0";
     if (!g_c3dOk)        world = "unavailable (GPU init)";
     else if (!g_target)  world = "unavailable (render target)";
     else if (!g_dvlb)    world = "unavailable (shader)";
     else if (!g_land.ok) world = "unavailable (land model)";
-    else if (!g_sky.ok)  world = "3D v1.0 (sky dome missing)   top corners: L=slot0 R=slot2";
+    else if (!g_sky.ok)  world = "3D v2.0 (sky dome missing)";
     printf("\n  World: %s   Audio: %s\n", world, g_audioOk ? "on" : "off");
     printCharacterLine(g);
     printf("  Music: %s\n", g_music.loaded ? "playing" : "not playing");
-    if (g_landDiag[0]) printf("%s\n", g_landDiag);
     if (g_landFixNote[0]) printf("  Land: corrected (%s)\n", g_landFixNote);
     if (g_missingCount > 0) {
         printf("  Missing asset: %s%s\n",
@@ -4677,7 +5357,7 @@ int main(int argc, char* argv[]) {
 
     while (aptMainLoop()) {
         u64 frameStart = (u64)svcGetSystemTick();
-        g_profVboTicks = g_profNrmTicks = g_profFlushTicks = 0;   // Perf breakdown
+        g_profSkinTicks = g_profVboTicks = g_profFlushTicks = 0;   // Perf breakdown
         hidScanInput();
         u32 kDown = hidKeysDown();
         u32 kHeld = hidKeysHeld();
@@ -4789,6 +5469,7 @@ int main(int argc, char* argv[]) {
         // --- Bottom screen HUD ---------------------------------------------
         if (g.state == APP_MENU) {
             menuTime += dt;
+            hudQueueFullClear();
             if (g.needsRedraw) {
                 Game_DrawMenu(&g);
                 printStatusLine(&g);
@@ -4798,7 +5479,7 @@ int main(int argc, char* argv[]) {
             hudTimer += dt;
             if (hudTimer >= 0.1f || g.needsRedraw) {
                 hudTimer = 0.0f;
-                drawFlightHud(&g);
+                drawFlightHud(&g, sceneTime);
                 g.needsRedraw = false;
             }
         }
@@ -4867,14 +5548,14 @@ int main(int argc, char* argv[]) {
             float logicMs = ticksToMs(logicT - frameStart);
             float poseMs  = ticksToMs(poseT - logicT);
             float hudMs   = ticksToMs(logicDone - poseT);
-            float nrmMs   = ticksToMs(g_profNrmTicks);
+            float skinMs  = ticksToMs(g_profSkinTicks);
             float vboMs   = ticksToMs(g_profVboTicks);
             float flushMs = ticksToMs(g_profFlushTicks);
             if (g_perf.fps <= 0.0f) {
                 g_perf.fps = fps; g_perf.cpuMs = cpu;
                 g_perf.waitMs = wait; g_perf.drawMs = draw;
                 g_perf.logicMs = logicMs; g_perf.poseMs = poseMs; g_perf.hudMs = hudMs;
-                g_perf.nrmMs = nrmMs; g_perf.vboMs = vboMs; g_perf.flushMs = flushMs;
+                g_perf.skinMs = skinMs; g_perf.vboMs = vboMs; g_perf.flushMs = flushMs;
             } else {
                 const float a = 0.15f;   // smooth the 10 Hz readout
                 g_perf.fps     += (fps  - g_perf.fps)     * a;
@@ -4884,7 +5565,7 @@ int main(int argc, char* argv[]) {
                 g_perf.logicMs += (logicMs - g_perf.logicMs) * a;
                 g_perf.poseMs  += (poseMs  - g_perf.poseMs)  * a;
                 g_perf.hudMs   += (hudMs   - g_perf.hudMs)   * a;
-                g_perf.nrmMs   += (nrmMs   - g_perf.nrmMs)   * a;
+                g_perf.skinMs  += (skinMs  - g_perf.skinMs)  * a;
                 g_perf.vboMs   += (vboMs   - g_perf.vboMs)   * a;
                 g_perf.flushMs += (flushMs - g_perf.flushMs) * a;
             }
@@ -4899,17 +5580,19 @@ int main(int argc, char* argv[]) {
         skinFree(&c.skin);
         animSetFree(&c.anim);
         free(c.local);
-        free(c.deformed);
         free(c.world);
+        free(c.worldNrm);
+        free(c.restNrm);
         free(c.blendFrom);
-        shadeAdjFree(&c.shade);
+        free(c.usedVerts);
+        free(c.clipBone);
     }
     if (g_c3dOk) {
         if (g_land.vbo) linearFree(g_land.vbo);
         if (g_sky.vbo) linearFree(g_sky.vbo);
         if (g_ocean.vbo) linearFree(g_ocean.vbo);
+        if (g_oceanFillVbo) { linearFree(g_oceanFillVbo); g_oceanFillVbo = NULL; }
         if (g_lava.vbo) linearFree(g_lava.vbo);
-        if (g_atlasCheck[0].vbo) linearFree(g_atlasCheck[0].vbo);
         if (g_boostFxVbo) { linearFree(g_boostFxVbo); g_boostFxVbo = NULL; }
         if (g_volcanoVbo) { linearFree(g_volcanoVbo); g_volcanoVbo = NULL; }
         if (g_loopFxVbo) { linearFree(g_loopFxVbo); g_loopFxVbo = NULL; }

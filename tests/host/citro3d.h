@@ -60,6 +60,7 @@ static inline C3D_FVec FVec3_New(float x, float y, float z) { C3D_FVec v; v.x = 
 static inline float C3D_AngleFromDegrees(float deg) { return deg * 3.14159265358979f / 180.0f; }
 
 static inline void Mtx_Copy(C3D_Mtx* d, const C3D_Mtx* s) { *d = *s; }
+static inline void Mtx_Identity(C3D_Mtx* m) { int i; for (i = 0; i < 16; ++i) m->m[i] = 0.0f; m->m[0] = m->m[5] = m->m[10] = m->m[15] = 1.0f; }
 static inline void Mtx_Translate(C3D_Mtx* m, float x, float y, float z, bool r) { (void)m; (void)x; (void)y; (void)z; (void)r; }
 static inline void Mtx_RotateX(C3D_Mtx* m, float a, bool r) { (void)m; (void)a; (void)r; }
 static inline void Mtx_RotateY(C3D_Mtx* m, float a, bool r) { (void)m; (void)a; (void)r; }

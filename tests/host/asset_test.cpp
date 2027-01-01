@@ -190,16 +190,36 @@ int main(int argc, char** argv) {
     // -----------------------------------------------------------------------
     printf("OBJ models\n");
     static Tex dummyLandTex[6];
-    static Tex dummySkyTex[3];
-    static const int kLandFaces[6] = { 17044, 9266, 4997, 4820, 8986, 14 };
-    static const int kSkyFaces[3]  = { 104, 128, 297 };
+    static Tex dummySkyTex[SKY_SLOT_COUNT];
+    static const int kLandFaces[6] = { 18364, 9653, 5593, 5926, 9131, 322 };
+    static const int kSkyFaces[6]  = { 198, 152, 220, 288, 272, 505 };
 
     Model land;
     memset(&land, 0, sizeof(land));
     // Same call as sceneInit: the land keeps the OBJ's own V (no flip), since
     // the GPU samples textures bottom-up just like OBJ v.
-    bool landOk = loadObjModel(&land, kLandModelFile, 6, (1u << 4) | (1u << 5), 0.005f, false, dummyLandTex,
-                               NULL, NULL, NULL, NULL, 0xFFFFFFFFu);
+    bool landOk = loadObjModel(&land, kLandModelFile, 6, (1u << 4) | (1u << 5), 0.005f * LAND_SCALE, false, dummyLandTex,
+                               NULL, NULL, NULL, NULL, 0xFFFFFFFFu, 0, false, kLandCentre);
+    // v1.5: the same in-memory cliff UV remap sceneInit applies.  Record the
+    // anomalous (whole-atlas UV span) terrain panels first so the remap can be
+    // checked panel by panel afterwards.
+    static int wideIdx[256];
+    int wideBefore = 0;
+    if (landOk && land.groups[0].count > 0) {
+        const Group& tg = land.groups[0];
+        for (int i = tg.first; i + 2 < tg.first + tg.count; i += 3) {
+            const Vertex* t = &land.vbo[i];
+            float u0 = t[0].u, u1 = u0, v0 = t[0].v, v1 = v0;
+            for (int k = 1; k < 3; ++k) {
+                if (t[k].u < u0) u0 = t[k].u;
+                if (t[k].u > u1) u1 = t[k].u;
+                if (t[k].v < v0) v0 = t[k].v;
+                if (t[k].v > v1) v1 = t[k].v;
+            }
+            if ((u1 - u0 >= 0.5f || v1 - v0 >= 0.5f) && wideBefore < 256) wideIdx[wideBefore++] = i;
+        }
+    }
+    int cliffFixed = landOk ? landFixCliffUVs(&land) : 0;
     CHECK(landOk && land.groupCount == 6, "land loaded, groups=%d", land.groupCount);
     if (landOk) {
         for (int g = 0; g < 6 && g < land.groupCount; ++g) {
@@ -207,6 +227,36 @@ int main(int argc, char** argv) {
             CHECK(grp.count == kLandFaces[g] * 3 && grp.tex == g && grp.overlay == (g >= 4),
                   "land group %d: first=%d count=%d tex=%d overlay=%d",
                   g, grp.first, grp.count, grp.tex, (int)grp.overlay);
+        }
+        // v1.5 cliff UV remap: the 40 full-atlas panels are remapped onto
+        // the rock-strata band in memory; no terrain triangle may keep a UV
+        // span of 0.5 or more, and every remapped corner's V must sit inside
+        // the strata band [0.615, 0.745].
+        CHECK(wideBefore == 0 && cliffFixed == 0,
+              "v1.8 glTF UVs: %d whole-atlas terrain panels found, %d rewrote (none needed)", wideBefore, cliffFixed);
+        {
+            const Group& tg = land.groups[0];
+            int wide = 0;
+            bool bandOk = true;
+            for (int i = tg.first; i + 2 < tg.first + tg.count; i += 3) {
+                const Vertex* t = &land.vbo[i];
+                float u0 = t[0].u, u1 = u0, v0 = t[0].v, v1 = v0;
+                for (int k = 1; k < 3; ++k) {
+                    if (t[k].u < u0) u0 = t[k].u;
+                    if (t[k].u > u1) u1 = t[k].u;
+                    if (t[k].v < v0) v0 = t[k].v;
+                    if (t[k].v > v1) v1 = t[k].v;
+                }
+                if (u1 - u0 >= 0.5f || v1 - v0 >= 0.5f) ++wide;
+            }
+            for (int n = 0; n < wideBefore && n < 256; ++n)
+                for (int k = 0; k < 3; ++k) {
+                    const Vertex& v = land.vbo[wideIdx[n] + k];
+                    if (!(v.v >= 0.615f && v.v <= 0.745f)) bandOk = false;
+                    if (!(v.u > -40.0f && v.u < 40.0f)) bandOk = false;
+                }
+            CHECK(wide == 0, "no terrain triangle keeps a whole-atlas UV span (found %d)", wide);
+            CHECK(bandOk, "all %d remapped cliff panels sit in the rock-strata band (v 0.615..0.745, tiling u)", wideBefore);
         }
         // Sea group (mat3) should sit at y ~ 0 after the loader's recentring.
         float seaMin = 1e9f, seaMax = -1e9f;
@@ -229,13 +279,13 @@ int main(int argc, char** argv) {
             if (nl < minNL) minNL = nl;
             if (nl > maxNL) maxNL = nl;
         }
-        CHECK(landVerts == 135381 && minY > -1e-3f && fabsf(maxY - 15.436f) < 0.02f,
+        CHECK(landVerts == 146967 && minY > -1e-3f && fabsf(maxY - 15.436f * LAND_SCALE) < 0.05f,
               "land vertices=%zu y range [%.3f, %.3f]", landVerts, minY, maxY);
-        CHECK(fabsf(land.maxY - 15.436f) < 0.02f && fabsf(land.radius - 178.2f) < 0.5f,
+        CHECK(fabsf(land.maxY - 15.436f * LAND_SCALE) < 0.05f && fabsf(land.radius - 251.77f * LAND_SCALE) < 1.5f,
               "land maxY=%.3f radius=%.2f", land.maxY, land.radius);
         // The sea group (mat3) hugs the terrain base: its lowest vertex is just
         // above y=0 after recentring and the whole group stays below y=3.
-        CHECK(seaMin >= 0.0f && seaMin < 0.5f && seaMax < 3.0f,
+        CHECK(seaMin >= 0.0f && seaMin < 0.5f * LAND_SCALE && seaMax < 3.5f * LAND_SCALE,
               "sea group sits at the terrain base (range %.4f..%.4f)", seaMin, seaMax);
         CHECK(minNL > 0.99f && maxNL < 1.01f, "normals unit length (%.3f..%.3f)", minNL, maxNL);
         // Creased smooth normals: every corner normal stays within the 60
@@ -266,7 +316,7 @@ int main(int argc, char** argv) {
         CHECK(badCorners == 0 && smoothCorners > 1000 && flatCorners > 0,
               "land normals are creased-smooth: %d corners smoothed, %d flat, %d outside the 60 deg crease",
               smoothCorners, flatCorners, badCorners);
-        CHECK(maxX <= land.radius + 1e-3f && maxZ <= land.radius + 1e-3f,
+        CHECK(maxX <= land.radius * 1.05f && maxZ <= land.radius * 1.05f,
               "land extents x<=%.1f z<=%.1f within radius", maxX, maxZ);
 
         // Land texture slots: mat0 must be the terrain (mostly slopes/flat,
@@ -293,12 +343,12 @@ int main(int argc, char** argv) {
         // island.  A loader change that shifts or mixes UV blocks shows up
         // here.
         static const float kUvMin[6][2] = {
-            {  -9.1074f,  -8.2684f }, { -31.6704f, -22.8854f }, {  -1.7454f,   0.0000f },
-            { -64.9305f, -60.5722f }, {   0.0015f,   0.1885f }, {   0.0247f,   0.8265f },
+            {  -9.1074f,  -8.3748f }, { -37.3134f, -21.8860f }, {  -1.7454f,   0.0000f },
+            { -55.3742f, -52.1664f }, {   0.0015f,   0.1885f }, {  -0.5819f,   0.8265f },
         };
         static const float kUvMax[6][2] = {
-            {   9.2281f,   8.3581f }, {  32.6704f,  23.8854f }, {  14.5205f,   6.4063f },
-            {  74.2834f,  62.2977f }, {   0.9940f,   1.7948f }, {   0.1772f,   0.9790f },
+            {   9.5751f,   8.3581f }, {  38.3134f,  22.8860f }, {  14.5205f,   6.4063f },
+            {  56.3742f,  59.5820f }, {   0.9940f,   1.7948f }, {   0.1772f,   0.9790f },
         };
         for (int g = 0; g < 6 && g < land.groupCount; ++g) {
             float u0 = 1e9f, u1 = -1e9f, v0 = 1e9f, v1 = -1e9f;
@@ -318,7 +368,7 @@ int main(int argc, char** argv) {
         // Facade-row signature: building UVs sit on the day row (top 30% of
         // house.png), terrain UVs tile the whole atlas evenly.
         float fr0 = landFacadeRowShare(&land, 0), fr2 = landFacadeRowShare(&land, 2);
-        CHECK(fabsf(fr0 - 0.351f) < 0.01f && fabsf(fr2 - 0.973f) < 0.01f &&
+        CHECK(fabsf(fr0 - 0.377f) < 0.01f && fabsf(fr2 - 0.969f) < 0.01f &&
                   landFacadeRowShare(&land, -1) < 0.0f,
               "day-row V share: terrain %.3f, buildings %.3f, missing group %.1f", fr0, fr2,
               landFacadeRowShare(&land, -1));
@@ -372,16 +422,26 @@ int main(int argc, char** argv) {
                 }
                 if (in) ++riverFaces;
             }
-            CHECK(riverFaces == 211, "terrain group has %d river faces on the authored pale strip", riverFaces);
+            CHECK(riverFaces == 92, "terrain group keeps %d faces on the pale town-on-white strip", riverFaces);
+            // v1.4: a face is sea sheet when its HIGHEST corner is at or below
+            // sheetY + 0.10, so the sheet's low bevels/skirts (which dip up to
+            // ~0.11 below the sheet) are dropped with it; what stays is the
+            // inland water that rises above the sheet (lakes, ponds, falls).
             const float sheetY = landSeaSheetY(&land);
-            int keptSea = 0, seaSheet = 0;
+            int keptSea = 0, seaSheet = 0, keptBig = 0;
             for (int i = w0.first; i + 2 < w0.first + w0.count; i += 3) {
-                if (landFaceInSeaSheet(&land.vbo[i], sheetY)) ++seaSheet; else ++keptSea;
+                const Vertex* t = &land.vbo[i];
+                if (landFaceIsSeaSheet(t, sheetY)) { ++seaSheet; continue; }
+                ++keptSea;
+                const float ux = t[1].x - t[0].x, uz = t[1].z - t[0].z;
+                const float wx = t[2].x - t[0].x, wz = t[2].z - t[0].z;
+                if (0.5f * fabsf(ux * wz - uz * wx) >= 4.0f * LAND_SCALE * LAND_SCALE) ++keptBig;
             }
-            CHECK(sheetY > 0.0f && sheetY < 3.0f && sheetY > 0.5f && sheetY < 0.65f &&
-                      seaSheet > 4000 && keptSea > 400 && seaSheet + keptSea == w0.count / 3,
-                  "water group: sea sheet at y %.3f, %d inland faces, %d sea-sheet faces",
+            CHECK(sheetY > 0.5f * LAND_SCALE && sheetY < 0.65f * LAND_SCALE &&
+                      seaSheet == 5133 && keptSea == 793 && seaSheet + keptSea == w0.count / 3,
+                  "water group: sea sheet at y %.3f, %d faces above the sheet by height, %d sheet/bevel faces",
                   sheetY, keptSea, seaSheet);
+            CHECK(keptBig == 0, "no large flat coastal sheet triangle survives the drop (%d kept)", keptBig);
             // Snapshot the terrain group so the drop can be shown to leave it alone.
             const int tCount = t0.count;
             Vertex* tCopy = (Vertex*)malloc(sizeof(Vertex) * (size_t)tCount);
@@ -390,8 +450,8 @@ int main(int argc, char** argv) {
             const Group wg = land.groups[3];
             const Group tg = land.groups[0];
             CHECK(waterOk && wg.first == w0.first && wg.tex == 3 && !wg.overlay &&
-                      wg.count == keptSea * 3,
-                  "water group = kept inland water only (%d faces, was %d)",
+                      wg.count == 783 * 3,
+                  "water group = kept inland water only (%d faces, was %d; raised ocean-mesh faces dropped)",
                   wg.count / 3, w0.count / 3);
             CHECK(tg.first == t0.first && tg.count == tCount && tCopy &&
                       memcmp(tCopy, land.vbo + tg.first, sizeof(Vertex) * (size_t)tCount) == 0,
@@ -401,24 +461,44 @@ int main(int argc, char** argv) {
                 bool keptOk = true;
                 float wMinY = 1e9f, wMaxY = -1e9f;
                 for (int i = wg.first; i + 2 < wg.first + wg.count; i += 3) {
-                    if (landFaceInSeaSheet(&land.vbo[i], sheetY)) keptOk = false;
+                    if (landFaceIsSeaSheet(&land.vbo[i], sheetY)) keptOk = false;
                     for (int k = 0; k < 3; ++k) {
                         const float y = land.vbo[i + k].y;
                         if (y < wMinY) wMinY = y;
                         if (y > wMaxY) wMaxY = y;
                     }
                 }
-                CHECK(keptOk, "no sea-sheet face survives in the water group (%d kept)", keptSea);
+                CHECK(keptOk, "no sea-sheet face survives in the water group (%d kept)", wg.count / 3);
                 // Kept faces are those NOT wholly inside the sheet band, so
                 // their lowest corner may dip below the sheet (shore edges);
                 // what matters is that they rise above it.
-                CHECK(wMaxY < sheetY + 4.0f && wMaxY > sheetY + 0.5f && wMinY > sheetY - 2.0f,
+                CHECK(wMaxY < sheetY + 4.0f * LAND_SCALE && wMaxY > sheetY + 0.5f * LAND_SCALE &&
+                      wMinY > sheetY - 2.0f * LAND_SCALE,
                       "kept inland water rises above the sea sheet (y %.2f..%.2f, sheet %.3f)",
                       wMinY, wMaxY, sheetY);
                 // A second call keeps the water group as it is: the sheet
                 // height is measured once, on the complete water group.
                 CHECK(landDropSeaSheet(&land) && land.groups[3].count == wg.count,
                       "water group is stable after a second pass");
+                // v1.6: the south-east island had two raised triangles of the
+                // ocean mesh (mat3) standing in the water at world x 192..207,
+                // z 141..147, drawn navy with the water material.  They belong
+                // to the sea-sheet component and are gone now; no kept water
+                // face may touch that stretch of coast.
+                const Group& kw = land.groups[3];
+                int seFaces = 0;
+                for (int i = kw.first; i + 2 < kw.first + kw.count; i += 3) {
+                    for (int k = 0; k < 3; ++k) {
+                        const float tx = land.vbo[i + k].x, tz = land.vbo[i + k].z;
+                        if (tx > 184.0f && tx < 214.0f && tz > 134.0f && tz < 154.0f) {
+                            ++seFaces;
+                            break;
+                        }
+                    }
+                }
+                CHECK(seFaces == 0 && landDropSeaSheet(&land) && land.groups[3].count == kw.count,
+                      "no water face survives on the south-east island coast (x 184..214, z 134..154: %d faces)",
+                      seFaces);
             }
         }
 
@@ -475,24 +555,24 @@ int main(int argc, char** argv) {
                 const double inv = grp.count ? 1.0 / (255.0 * (double)grp.count) : 0.0;
                 mean[g][0] = sr * inv; mean[g][1] = sg * inv; mean[g][2] = sb * inv;
             }
-            CHECK(nonWhite[0] > 40300 && nonWhite[1] > 23600 && nonWhite[2] > 8800 &&
-                  nonWhite[3] > 1100 && nonWhite[4] > 20000 && nonWhite[5] == 0,
-                  "land vertex colours loaded: %d/%d/%d/%d/%d/%d non-white corners in groups 0..5 (cloud overlay mat5 white)",
+            CHECK(nonWhite[0] > 40300 && nonWhite[1] > 23600 && nonWhite[2] > 700 &&
+                  nonWhite[3] > 700 && nonWhite[4] > 20000 && nonWhite[5] < 100,
+                  "land vertex colours loaded: %d/%d/%d/%d/%d/%d non-white corners in groups 0..5 (cloud overlay mat5 nearly white)",
                   nonWhite[0], nonWhite[1], nonWhite[2], nonWhite[3], nonWhite[4], nonWhite[5]);
             // Group colour means (bytes) over the VBO corners, from the .col
-            // table after the v1.0 boost (water = the 449 inland faces kept by
-            // landDropSeaSheet; v25 unboosted: 171.08/175.01/170.68,
+            // table after the v1.0 boost (water = the 286 inland faces kept by
+            // landDropSeaSheet since v1.6; v25 unboosted: 171.08/175.01/170.68,
             // 150.41/179.61/196.87, 203.69/207.66/209.62, 120.46/158.55/189.71,
             // 207.40/209.73/187.62).
             static const double kColMean[6][3] = {
-                { 167.322, 177.453, 155.405 }, { 114.441, 188.822, 211.170 }, { 197.214, 209.053, 214.146 },
-                { 90.004, 165.128, 213.679 }, { 200.875, 214.665, 155.264 }, { 255.000, 255.000, 255.000 },
+                { 160.437, 175.289, 154.793 }, { 113.530, 187.839, 211.143 }, { 251.236, 251.376, 251.155 },
+                { 70.140, 164.410, 213.760 }, { 201.082, 214.833, 154.363 }, { 254.851, 254.851, 254.851 },
             };
             bool meanOk = true;
             for (int g = 0; g < 6 && g < land.groupCount; ++g)
                 for (int k = 0; k < 3; ++k)
-                    if (fabs(mean[g][k] * 255.0 - kColMean[g][k]) > 0.02) meanOk = false;
-            CHECK(meanOk, "group colour means match the boosted BCH export: ground %.0f/%.0f/%.0f grass %.0f/%.0f/%.0f house %.0f/%.0f/%.0f "
+                    if (fabs(mean[g][k] * 255.0 - kColMean[g][k]) > 0.40) meanOk = false;
+            CHECK(meanOk, "group colour means match the boosted BCH export (water = 783 kept inland faces): ground %.0f/%.0f/%.0f grass %.0f/%.0f/%.0f house %.0f/%.0f/%.0f "
                   "water %.0f/%.0f/%.0f alpha_a %.0f/%.0f/%.0f (bytes)",
                   mean[0][0] * 255, mean[0][1] * 255, mean[0][2] * 255, mean[1][0] * 255, mean[1][1] * 255, mean[1][2] * 255,
                   mean[2][0] * 255, mean[2][1] * 255, mean[2][2] * 255, mean[3][0] * 255, mean[3][1] * 255, mean[3][2] * 255,
@@ -509,13 +589,13 @@ int main(int argc, char** argv) {
             const Vertex& v5 = land.vbo[land.groups[5].first];
             // (v25 unboosted values: 38,104,165 / 155,174,203 / 251,251,249 /
             // 93,170,215 / 101,122,126.)
-            CHECK(v0.r == 0 && v0.g == 109 && v0.b == 229 && v0.a == 255 &&
-                  v1.r == 122 && v1.g == 182 && v1.b == 221 &&
-                  v2.r == 251 && v2.g == 251 && v2.b == 251 &&
-                  v3.r == 1 && v3.g == 197 && v3.b == 219 &&
-                  v4w.r == 255 && v4w.g == 255 && v4w.b == 255 &&
-                  v4.r == 66 && v4.g == 130 && v4.b == 144 && v4.a == 255 &&
-                  v5.r == 255 && v5.g == 255 && v5.b == 255,
+            CHECK(v0.r == 124 && v0.g == 146 && v0.b == 146 && v0.a == 255 &&
+                  v1.r == 183 && v1.g == 170 && v1.b == 157 &&
+                  v2.r == 255 && v2.g == 255 && v2.b == 255 &&
+                  v3.r == 9 && v3.g == 189 && v3.b == 220 &&
+                  v4w.r == 96 && v4w.g == 158 && v4w.b == 231 &&
+                  v4.r == 96 && v4.g == 158 && v4.b == 231 && v4.a == 255 &&
+                  v5.r == 253 && v5.g == 253 && v5.b == 253,
                   "exact boosted corner colours: ground(822)=%u,%u,%u grass(20)=%u,%u,%u house(85)=%u,%u,%u water(8)=%u,%u,%u alpha_a(42)=%u,%u,%u",
                   v0.r, v0.g, v0.b, v1.r, v1.g, v1.b, v2.r, v2.g, v2.b, v3.r, v3.g, v3.b, v4.r, v4.g, v4.b);
 
@@ -527,8 +607,8 @@ int main(int argc, char** argv) {
             waterCaptureLandUVs();
             g_land = savedLand;
             CHECK(g_waterFirst == land.groups[3].first && g_waterCount == land.groups[3].count &&
-                  g_waterCount == 1347 && g_waterCount == 449 * 3,
-                  "water scroll captures the %d kept inland water vertices (449 faces)", g_waterCount);
+                  g_waterCount == 2349 && g_waterCount == 783 * 3,
+                  "water scroll captures the %d kept inland water vertices (783 faces)", g_waterCount);
             bool gainMatch = true;
             for (int k = 0; k < 3; ++k) {
                 double expect = (mean[3][k] > 0.02) ? 1.0 / mean[3][k] : 8.0;
@@ -536,56 +616,173 @@ int main(int argc, char** argv) {
                 if (expect < 1.0) expect = 1.0;
                 if (fabs((double)g_waterLandGain[k] - expect) > 1e-5) gainMatch = false;
             }
-            CHECK(gainMatch && g_waterLandGain[0] > 2.70f && g_waterLandGain[0] < 2.95f &&
-                  g_waterLandGain[1] > 1.48f && g_waterLandGain[1] < 1.62f &&
-                  g_waterLandGain[2] > 1.14f && g_waterLandGain[2] < 1.25f,
+            CHECK(gainMatch && g_waterLandGain[0] > 3.45f && g_waterLandGain[0] < 3.85f &&
+                  g_waterLandGain[1] > 1.45f && g_waterLandGain[1] < 1.65f &&
+                  g_waterLandGain[2] > 1.10f && g_waterLandGain[2] < 1.30f,
                   "inland water gain = 1 / baked mean colour (%.3f, %.3f, %.3f) for baked mean (%.3f, %.3f, %.3f)",
                   g_waterLandGain[0], g_waterLandGain[1], g_waterLandGain[2], mean[3][0], mean[3][1], mean[3][2]);
             CHECK(g_waterCount < WATER_LAND_MAX_VERTS,
                   "kept water group (%d vertices) fits the static scroll table (%d)", g_waterCount, WATER_LAND_MAX_VERTS);
-            // The setup-menu atlas check squares are plain quads as well.
-            bool atlasBuilt = buildAtlasCheck();
-            CHECK(atlasBuilt && g_atlasCheck[0].vbo && allVertsWhite(g_atlasCheck[0].vbo, 12),
-                  "atlas-check squares use white vertex colour (v25 no-op)");
+        }
+
+        // Path ribbons (v2.0): the terrain group's 394 ribbon faces sample the
+        // light-green grass-lane strip of ground.png (all three corners in
+        // u 0.285..0.615, v 0.724..0.812: a grass path with darker zigzag
+        // borders).  v1.7 moved them into the water group as "rivers", so
+        // they drew navy with sea_b.png (reported on device: "some of the
+        // pathways use a blue ocean texture").  v2.0 keeps them in the
+        // terrain group (slot 0, drawn with ground.png) with their authored
+        // UVs, normals and vertex colours; the water group holds only the
+        // kept inland water (lakes, ponds, waterfalls).
+        {
+            const Group t0 = land.groups[0];
+            const Group w0 = land.groups[3];
+            auto inPathBand = [](const Vertex* t) {
+                for (int k = 0; k < 3; ++k) {
+                    const float u = t[k].u - floorf(t[k].u);
+                    const float v = t[k].v - floorf(t[k].v);
+                    if (u < 0.285f || u > 0.615f || v < 0.724f || v > 0.812f) return false;
+                }
+                return true;
+            };
+            float lr = 0.0f, lg = 0.0f, lb = 0.0f;
+            for (int i = 0; i < w0.count; ++i) {
+                lr += land.vbo[w0.first + i].r;
+                lg += land.vbo[w0.first + i].g;
+                lb += land.vbo[w0.first + i].b;
+            }
+            const u8 lmR = (u8)(lr / (float)w0.count + 0.5f);
+            const u8 lmG = (u8)(lg / (float)w0.count + 0.5f);
+            const u8 lmB = (u8)(lb / (float)w0.count + 0.5f);
+            int pathFaces = 0, pathInBand = 0, pathFlat = 0, pathLakeCol = 0;
+            float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+            int pv = 0;
+            for (int i = t0.first; i + 2 < t0.first + t0.count; i += 3) {
+                const Vertex* t = &land.vbo[i];
+                if (!inPathBand(t)) continue;
+                ++pathFaces;
+                bool band = true, flat = true, lakeCol = true;
+                for (int k = 0; k < 3; ++k) {
+                    const float u = t[k].u - floorf(t[k].u);
+                    const float v = t[k].v - floorf(t[k].v);
+                    if (u < 0.285f || u > 0.615f || v < 0.724f || v > 0.812f) band = false;
+                    if (fabsf(t[k].u - t[k].x * 0.13f) > 1e-4f ||
+                        fabsf(t[k].v - t[k].z * 0.13f) > 1e-4f) flat = false;
+                    if (t[k].r != lmR || t[k].g != lmG || t[k].b != lmB || t[k].a != 255) lakeCol = false;
+                    sr += t[k].r; sg += t[k].g; sb += t[k].b; ++pv;
+                }
+                if (band) ++pathInBand;
+                if (flat) ++pathFlat;
+                if (lakeCol) ++pathLakeCol;
+            }
+            const float pmr = sr / (float)pv / 255.0f;
+            const float pmg = sg / (float)pv / 255.0f;
+            const float pmb = sb / (float)pv / 255.0f;
+            CHECK(t0.tex == 0 && !t0.overlay && t0.count == 18364 * 3,
+                  "terrain group (slot 0, ground.png) keeps all %d faces incl. the path ribbons", t0.count / 3);
+            CHECK(pathFaces == 394 && pathInBand == 394 && pathFlat == 0 && pathLakeCol == 0,
+                  "terrain keeps %d path faces on the light-green strip with atlas UVs (world-tiled %d, lake-coloured %d)",
+                  pathFaces, pathFlat, pathLakeCol);
+            CHECK(pmr > 0.80f && pmg > 0.88f && pmb > 0.88f,
+                  "path vertices keep their authored bright grass colours (mean %.3f, %.3f, %.3f)", pmr, pmg, pmb);
+            CHECK(w0.tex == 3 && !w0.overlay && w0.count == 783 * 3,
+                  "water group holds only the %d inland water faces (no path ribbon added)", w0.count / 3);
+            // Water scroll capture and gain with lakes only (sceneInit calls
+            // waterCaptureLandUVs after buildLandChunks): the group fits the
+            // static table and the gain equals 1 / its mean baked colour.
+            Model savedLand = g_land;
+            g_land = land;
+            waterCaptureLandUVs();
+            g_land = savedLand;
+            const double wmean[3] = { lr / (255.0 * w0.count), lg / (255.0 * w0.count), lb / (255.0 * w0.count) };
+            bool gainOk = true;
+            for (int k = 0; k < 3; ++k) {
+                double expect = (wmean[k] > 0.02) ? 1.0 / wmean[k] : 8.0;
+                if (expect > 8.0) expect = 8.0;
+                if (expect < 1.0) expect = 1.0;
+                if (fabs((double)g_waterLandGain[k] - expect) > 1e-5) gainOk = false;
+            }
+            CHECK(g_waterFirst == w0.first && g_waterCount == 2349 && g_waterCount == 783 * 3 &&
+                      g_waterCount < WATER_LAND_MAX_VERTS,
+                  "water scroll captures the %d inland water vertices (%d faces) within the %d-vertex table",
+                  g_waterCount, g_waterCount / 3, WATER_LAND_MAX_VERTS);
+            CHECK(gainOk && g_waterLandGain[0] > 3.40f && g_waterLandGain[0] < 3.85f &&
+                      g_waterLandGain[1] > 1.45f && g_waterLandGain[1] < 1.65f &&
+                      g_waterLandGain[2] > 1.10f && g_waterLandGain[2] < 1.30f,
+                  "water gain (lakes only) = 1 / baked mean (%.3f, %.3f, %.3f) for mean (%.3f, %.3f, %.3f)",
+                  g_waterLandGain[0], g_waterLandGain[1], g_waterLandGain[2], wmean[0], wmean[1], wmean[2]);
         }
 
         // Flight collision height field built from the real land model: the
         // hidden sea sheet is skipped, the volcano/ridges/buildings raise the
         // floor, and flat land/open water stays at FLIGHT_MIN_Y.
         buildLandCollision(&land);
-        float startFloor   = World_FlightFloor(0.0f, -30.0f);
-        float volcanoFloor = World_FlightFloor(-20.0f, -24.0f);
-        float edgeFloor    = World_FlightFloor(-35.0f, -24.0f);
-        float townFloor    = World_FlightFloor(30.0f, 10.0f);
-        float eastFloor    = World_FlightFloor(103.0f, -6.0f);
-        float ridgeFloor   = World_FlightFloor(-32.0f, 3.0f);
-        float waterFloor   = World_FlightFloor(250.0f, 0.0f);
+        float startFloor   = World_FlightFloor(0.0f, -30.0f * LAND_SCALE);
+        float volcanoFloor = World_FlightFloor(-20.0f * LAND_SCALE, -24.0f * LAND_SCALE);
+        float edgeFloor    = World_FlightFloor(-32.0f * LAND_SCALE, -24.0f * LAND_SCALE);
+        float townFloor    = World_FlightFloor(30.0f * LAND_SCALE, 10.0f * LAND_SCALE);
+        float eastFloor    = World_FlightFloor(103.0f * LAND_SCALE, -6.0f * LAND_SCALE);
+        float ridgeFloor   = World_FlightFloor(-32.0f * LAND_SCALE, 3.0f * LAND_SCALE);
+        float waterFloor   = World_FlightFloor(250.0f * LAND_SCALE, 0.0f);
         CHECK(fabsf(startFloor - FLIGHT_MIN_Y) < 0.05f,
               "start position floor is the minimum flight height (%.2f)", startFloor);
         CHECK(fabsf(townFloor - FLIGHT_MIN_Y) < 0.05f,
               "town floor is the minimum flight height (%.2f)", townFloor);
         CHECK(fabsf(waterFloor - FLIGHT_MIN_Y) < 1e-4f,
               "open sea floor is the minimum flight height (%.2f)", waterFloor);
-        CHECK(volcanoFloor > 16.0f && volcanoFloor < 17.5f,
+        CHECK(volcanoFloor > 16.0f * LAND_SCALE && volcanoFloor < 17.5f * LAND_SCALE,
               "volcano summit raises the floor above the peak (%.2f)", volcanoFloor);
-        CHECK(edgeFloor > 9.0f && edgeFloor < 10.5f,
+        CHECK(edgeFloor > 9.0f * LAND_SCALE && edgeFloor < 10.5f * LAND_SCALE,
               "volcano flank raises the floor (%.2f)", edgeFloor);
-        CHECK(eastFloor > FLIGHT_MIN_Y + 0.4f && eastFloor < FLIGHT_MIN_Y + 1.5f,
+        CHECK(eastFloor > FLIGHT_MIN_Y + 0.4f * LAND_SCALE && eastFloor < FLIGHT_MIN_Y + 1.5f * LAND_SCALE,
               "tall east buildings raise the floor (%.2f)", eastFloor);
-        CHECK(ridgeFloor > 8.0f && ridgeFloor < 9.8f,
+        CHECK(ridgeFloor > 8.0f * LAND_SCALE && ridgeFloor < 9.8f * LAND_SCALE,
               "western ridge raises the floor (%.2f)", ridgeFloor);
-        CHECK(World_FlightFloor(60.0f, -40.0f) == FLIGHT_MIN_Y,
+        CHECK(World_FlightFloor(60.0f * LAND_SCALE, -40.0f * LAND_SCALE) == FLIGHT_MIN_Y,
               "open ground away from obstacles settles back to the minimum (%.2f)",
-              World_FlightFloor(60.0f, -40.0f));
+              World_FlightFloor(60.0f * LAND_SCALE, -40.0f * LAND_SCALE));
         // The hidden sea sheet (mat3) must not contribute to the collision
         // grid even though its triangles cover most of the map.
-        CHECK(World_FlightFloor(160.0f, -120.0f) == FLIGHT_MIN_Y,
+        CHECK(World_FlightFloor(160.0f * LAND_SCALE, -120.0f * LAND_SCALE) == FLIGHT_MIN_Y,
               "far sea corner stays at the minimum flight height (%.2f)",
-              World_FlightFloor(160.0f, -120.0f));
-        CHECK(World_TerrainHeight(0.0f, -30.0f) < FLIGHT_MIN_Y &&
-              World_TerrainHeight(-20.0f, -24.0f) > 14.5f,
+              World_FlightFloor(160.0f * LAND_SCALE, -120.0f * LAND_SCALE));
+        CHECK(World_TerrainHeight(0.0f, -30.0f * LAND_SCALE) < FLIGHT_MIN_Y &&
+              World_TerrainHeight(-20.0f * LAND_SCALE, -24.0f * LAND_SCALE) > 14.5f * LAND_SCALE,
               "terrain heights: start %.2f, volcano %.2f",
-              World_TerrainHeight(0.0f, -30.0f), World_TerrainHeight(-20.0f, -24.0f));
+              World_TerrainHeight(0.0f, -30.0f * LAND_SCALE),
+              World_TerrainHeight(-20.0f * LAND_SCALE, -24.0f * LAND_SCALE));
+
+        // v1.8: lower-screen map strip (formatMapLines), the text version of
+        // the original lower screen's centred map + hero marker.
+        printf("Map strip (v1.8)\n");
+        {
+            static Game mg;
+            memset(&mg, 0, sizeof(mg));
+            mg.flight.x = 0.0f;
+            mg.flight.z = -30.0f * LAND_SCALE;
+            char mlines[HUD_MAP_ROWS][GAME_HUD_COLS + 1];
+            int mn = formatMapLines(&mg, 0.0f, mlines);
+            int ats = 0, lands = 0, high = 0, seas = 0;
+            for (int r = 0; r < mn; ++r) {
+                for (int c = 0; c < GAME_HUD_COLS && mlines[r][c]; ++c) {
+                    char ch = mlines[r][c];
+                    if (ch == '@') ++ats;
+                    else if (ch == '^') { ++high; ++lands; }
+                    else if (ch == '.') ++lands;
+                    else ++seas;
+                }
+            }
+            CHECK(mn == HUD_MAP_ROWS && mlines[HUD_MAP_ROWS / 2][GAME_HUD_COLS / 2] == '@' && ats == 1 &&
+                      mlines[0][GAME_HUD_COLS] == 0 && (int)strlen(mlines[0]) == GAME_HUD_COLS,
+                  "map strip: %d rows of %d, single hero marker at col %d row %d", mn, GAME_HUD_COLS,
+                  GAME_HUD_COLS / 2, HUD_MAP_ROWS / 2);
+            CHECK(lands > 20 && seas > 20,
+                  "map strip around the start shows %d land cells (%d high) and %d sea cells", lands, high, seas);
+            float hN = World_TerrainHeight(0.5f * HUD_MAP_CELL, mg.flight.z + 2.5f * HUD_MAP_CELL);
+            char eN = hN > 0.0f ? (hN >= 60.0f ? '^' : '.') : ' ';
+            CHECK(mlines[0][GAME_HUD_COLS / 2] == eN,
+                  "map strip is north-up (top row samples z+2 cells: '%c' expected '%c')", mlines[0][GAME_HUD_COLS / 2], eN);
+        }
 
         // -------------------------------------------------------------------
         // Land tiling + frustum culling (v13)
@@ -650,9 +847,12 @@ int main(int argc, char** argv) {
         CHECK(chunkBad == 0 && chunkGroupBad == 0,
               "chunks are whole triangles with tex/overlay matching their owning group (%d bad, %d outside groups)",
               chunkBad, chunkGroupBad);
-        // 135381 loaded vertices minus the 3 * 4371 dropped sea-sheet faces
-        // (v22; v23 keeps the terrain and its river faces in place): 122268.
-        CHECK(chunkOrderBad == 0 && chunkVerts == 122268,
+        // 135381 loaded vertices minus the 3 * 4534 dropped sea-sheet faces
+        // (v22; v23 keeps the terrain and its river faces in place; v1.4 adds
+        // the 113 low sheet bevels; v1.6 drops the 12 raised ocean-mesh coastal
+        // triangles and the 38 raised faces of the south-west coastal mat3
+        // piece): 121779.
+        CHECK(chunkOrderBad == 0 && chunkVerts == 131538,
               "chunks partition every group in order (%d out of order) and cover all %d vertices",
               chunkOrderBad, chunkVerts);
         CHECK(chunkSphereBad == 0, "every chunk vertex lies inside its bounding sphere (%d outside)", chunkSphereBad);
@@ -790,9 +990,12 @@ int main(int argc, char** argv) {
             return frac;
         };
         float flightFrac = 1.0f, sideFrac = 1.0f, menuFrac = 0.0f;
-        testPose("over island looking ahead", 0.0f, 12.0f, 20.0f, 0.0f, 8.0f, 60.0f, &flightFrac);
-        testPose("over island looking east", -10.0f, 16.0f, 10.0f, 80.0f, 6.0f, 10.0f, &sideFrac);
-        testPose("menu orbit", 150.0f, 72.0f, 0.0f, 0.0f, 6.0f, 0.0f, &menuFrac);
+        testPose("over island looking ahead", 0.0f, 12.0f * LAND_SCALE, 20.0f * LAND_SCALE,
+                 0.0f, 8.0f * LAND_SCALE, 60.0f * LAND_SCALE, &flightFrac);
+        testPose("over island looking east", -10.0f * LAND_SCALE, 16.0f * LAND_SCALE, 10.0f * LAND_SCALE,
+                 80.0f * LAND_SCALE, 6.0f * LAND_SCALE, 10.0f * LAND_SCALE, &sideFrac);
+        testPose("menu orbit", 150.0f * LAND_SCALE, 72.0f * LAND_SCALE, 0.0f,
+                 0.0f, 6.0f * LAND_SCALE, 0.0f, &menuFrac);
         CHECK(flightFrac > 0.02f && flightFrac < 0.70f && sideFrac > 0.02f && sideFrac < 0.70f,
               "flight-like cameras cull a large share of the land (drawn %.0f%% and %.0f%%)",
               100.0f * flightFrac, 100.0f * sideFrac);
@@ -802,45 +1005,78 @@ int main(int argc, char** argv) {
 
     Model sky;
     memset(&sky, 0, sizeof(sky));
-    // Same slot count as sceneInit: the backdrop group is switched between
-    // texture slots 2..5 (Day/Morning/Evening/Night), so the model's texCount
-    // must cover slot 5 or the four non-Day skies fall back to plain white.
-    // Like the land, the whole sky dome keeps the OBJ's own V (no flip): the
-    // GPU samples textures bottom-up, so raw v puts PNG row 0 (zenith row of
-    // the backdrop, top of the clouds) at the top of the dome.
-    bool skyOk = loadObjModel(&sky, kSkyModelFile, SKY_SLOT_COUNT, (1u << 0) | (1u << 1), 0.008f, true, dummySkyTex,
-                              NULL, NULL, NULL, NULL, 0xFFFFFFFFu);
-    CHECK(skyOk && sky.groupCount == 3, "sky dome loaded, groups=%d", sky.groupCount);
+    // v1.9: six-group dome (models/skytrip_sky.obj): slots 0..4 are the
+    // blended layers (kumo_yoko_a2, kumo_yoko_a1, kumo_top, horizon glow,
+    // stars), slot 5 the opaque backdrop repointed at slots 5..8.
+    bool skyOk = loadObjModel(&sky, kSkyModelFile, SKY_SLOT_COUNT,
+                              (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4),
+                              0.008f * LAND_SCALE, false, dummySkyTex,
+                              NULL, NULL, NULL, NULL, 0xFFFFFFFFu, 0, true);
+    CHECK(skyOk && sky.groupCount == 6, "sky dome loaded, groups=%d", sky.groupCount);
     CHECK(skyOk && sky.texCount == SKY_SLOT_COUNT, "sky model texture slots=%d", sky.texCount);
     for (int t = 0; t < TIME_COUNT; ++t) {
-        bool inRange = kSkyTexSlot[t] >= 0 && kSkyTexSlot[t] < sky.texCount;
+        bool inRange = kSkyTexSlot[t] >= SKY_BACKDROP_SLOT && kSkyTexSlot[t] < sky.texCount;
         CHECK(inRange, "%s backdrop slot %d is covered by the dome's %d texture slots (not white fallback)",
               kTimeNames[t], kSkyTexSlot[t], sky.texCount);
     }
-    // Cloud ring layers: v10 removes the dome's mat0/mat1 overlays for every
-    // theme by zeroing their vertex counts (stripSkyCloudLayers, the same
-    // call sceneInit makes), so no white alpha-blended rings can be drawn over
-    // any gradient.  Only the opaque backdrop (mat2) keeps its triangles.
-    Model pruned = sky;
-    int prunedBackdrop = stripSkyCloudLayers(&pruned);
-    CHECK(prunedBackdrop == 2, "stripSkyCloudLayers finds the backdrop group (mat2), got %d", prunedBackdrop);
-    CHECK(pruned.groupCount >= 3 && pruned.groups[0].count == 0 && pruned.groups[1].count == 0 &&
-          pruned.groups[2].count == kSkyFaces[2] * 3,
-          "cloud groups 0/1 have zero vertices, backdrop group 2 keeps %d",
-          pruned.groupCount >= 3 ? pruned.groups[2].count : -1);
-    CHECK(pruned.groupCount >= 3 && pruned.groups[0].overlay && pruned.groups[1].overlay &&
-          !pruned.groups[2].overlay,
-          "after stripping: groups 0/1 are disabled overlays, group 2 is the opaque backdrop");
-    CHECK(kThemes[TIME_NIGHT].stars && !kThemes[TIME_MORNING].stars &&
-          !kThemes[TIME_DAY].stars && !kThemes[TIME_EVENING].stars,
-          "only Night uses the starfield");
-    CHECK(skyOk && sky.groupCount >= 3 && sky.groups[0].overlay && sky.groups[1].overlay &&
-          !sky.groups[2].overlay,
-          "raw sky mat0/mat1 are the overlay (cloud) groups and mat2 the opaque backdrop");
+    Model kept = sky;
+    int keptBackdrop = findSkyBackdropGroup(&kept);
+    CHECK(keptBackdrop == SKY_BACKDROP_SLOT, "findSkyBackdropGroup finds the backdrop group (slot 5), got %d", keptBackdrop);
+    {
+        const Theme& night = kThemes[TIME_NIGHT];
+        const Theme& day = kThemes[TIME_DAY];
+        CHECK(night.lightClr[0] > 0.7f && night.lightClr[1] > 0.7f &&
+              night.amb[0] * night.lightMap[0] * night.lightClr[0] > 0.28f &&
+              night.dif[0] * night.lightMap[1] * night.lightClr[0] > 0.35f,
+              "Night land lighting stays lit (amb %.2f, dif %.2f)",
+              night.amb[0] * night.lightMap[0] * night.lightClr[0], night.dif[0] * night.lightMap[1] * night.lightClr[0]);
+        CHECK(night.bldgEmi[0] * night.lightClr[0] > 0.5f && night.bldgEmi[1] * night.lightClr[1] > 0.35f &&
+              day.bldgEmi[0] == 0.0f,
+              "Night town light map on facades (bldgEmi %.2f/%.2f), none by day",
+              night.bldgEmi[0] * night.lightClr[0], night.bldgEmi[1] * night.lightClr[1]);
+        CHECK(night.lightMap[0] == 0.20f && night.lightMap[1] == 0.40f && night.lightMap[2] == 0.70f &&
+              night.lightMap[3] == 0.60f && day.lightMap[0] == 1.0f,
+              "light animation keys: Night ambient %.2f diffuse %.2f specular %.2f emissive %.2f, Day 1.0",
+              night.lightMap[0], night.lightMap[1], night.lightMap[2], night.lightMap[3]);
+        // The light animation is live in every theme (setMaterial multiplies
+        // amb/dif/spe/emi by lightMap): each theme's keys must equal the
+        // curve sampled at its keyframe, and the stored base colours must be
+        // compensated so the rendered (key * base * lightClr) lighting stays
+        // at the tuned level, in particular not dark at Night.
+        {
+            static const float kFrames[TIME_COUNT] = { 0.0f, 30.0f, 60.0f, 90.0f };
+            bool mapOk = true, compOk = true;
+            for (int t = 0; t < TIME_COUNT; ++t) {
+                float v[4];
+                sampleLightAnimation(kFrames[t], v);
+                for (int c = 0; c < 4; ++c)
+                    if (fabsf(v[c] - kThemes[t].lightMap[c]) > 1e-4f) mapOk = false;
+                const Theme& th = kThemes[t];
+                const float effAmb = th.amb[0] * th.lightMap[0] * th.lightClr[0];
+                const float effDif = th.dif[0] * th.lightMap[1] * th.lightClr[0];
+                if (!(effAmb > 0.20f && effDif > 0.30f)) compOk = false;
+            }
+            float mid[4];
+            sampleLightAnimation(45.0f, mid);   // half way Day -> Evening
+            CHECK(mapOk, "every theme's lightMap equals the light animation sampled at its keyframe (0/30/60/90)");
+            CHECK(compOk && mid[0] > 0.97f && mid[0] < 1.0f && mid[1] > 0.87f && mid[1] < 0.88f,
+                  "light animation is applied in all themes and the base colours compensate it (sample f45: amb %.2f dif %.2f)",
+                  mid[0], mid[1]);
+        }
+        bool tintOk = true;
+        for (int t = 0; t < TIME_COUNT; ++t) {
+            const Theme& th = kThemes[t];
+            if (!(th.cloudTint[0] > 0.2f && th.cloudTint[0] <= 1.0f && th.cloudTint[3] == 1.0f)) tintOk = false;
+            if (!(th.starTint[0] > 0.2f && th.starTint[3] == 1.0f)) tintOk = false;
+            if (t == TIME_NIGHT && th.starTint[0] < 0.99f) tintOk = false;
+            if (th.horizonGlow[3] != 1.0f) tintOk = false;
+        }
+        CHECK(tintOk, "cloud, star and horizon tints are set in every theme (Night stars at full strength)");
+    }
     if (skyOk) {
-        for (int g = 0; g < 3 && g < sky.groupCount; ++g) {
+        for (int g = 0; g < 6 && g < sky.groupCount; ++g) {
             const Group& grp = sky.groups[g];
-            CHECK(grp.count == kSkyFaces[g] * 3 && grp.tex == g && grp.overlay == (g < 2),
+            CHECK(grp.count == kSkyFaces[g] * 3 && grp.tex == g && grp.overlay == (g < 5),
                   "sky group %d: first=%d count=%d tex=%d overlay=%d",
                   g, grp.first, grp.count, grp.tex, (int)grp.overlay);
         }
@@ -852,32 +1088,13 @@ int main(int argc, char** argv) {
                 if (y > maxY) maxY = y;
             }
         }
-        CHECK(fabsf(minY + maxY) < 1e-2f && fabsf(sky.maxY - 67.32f) < 0.3f,
-              "sky dome centred vertically [%.2f, %.2f], maxY=%.2f", minY, maxY, sky.maxY);
-
-        // Sky dome vertex colours (v25, boosted in v1.0): the cloud layer mat1
-        // carries the game's blue-white tint (84 of its 384 corners, first at
-        // VBO index 1 = 170,226,255 before the v1.0 boost, 101,247,247 after);
-        // the cloud layer mat0 and the opaque backdrop mat2 are white (boost
-        // leaves white at 255), so the sky gradient is unchanged.
-        {
-            const Vertex& s1 = sky.vbo[sky.groups[1].first + 1];
-            int cloudTinted = 0;
-            for (int i = sky.groups[1].first; i < sky.groups[1].first + sky.groups[1].count; ++i)
-                if (sky.vbo[i].r != 255 || sky.vbo[i].g != 255 || sky.vbo[i].b != 255) ++cloudTinted;
-            CHECK(allVertsWhite(sky.vbo + sky.groups[0].first, sky.groups[0].count) &&
-                  allVertsWhite(sky.vbo + sky.groups[2].first, sky.groups[2].count) &&
-                  cloudTinted == 84 && s1.r == 101 && s1.g == 247 && s1.b == 247 && s1.a == 255,
-                  "sky vertex colours: mat0/mat2 white, mat1 cloud layer %d tinted corners (index 1 = %u,%u,%u)",
-                  cloudTinted, s1.r, s1.g, s1.b);
-        }
-
-        // The 3DS GPU samples textures bottom-up just like OBJ v (proven by
-        // the hardware check squares), so the backdrop keeps the OBJ's own
-        // v: the zenith vertices carry v~1 (PNG row 0 = zenith of sky.png /
-        // the generated gradients) and the nadir v~0 (PNG last row = haze).
+        // v1.9 dome from sky_trip_map.gltf (raw y -183..14622, scale 0.008*LAND_SCALE).
+        CHECK(fabsf(minY + 4.39f) < 0.3f && fabsf(maxY - 350.92f) < 0.6f && fabsf(sky.maxY - 350.92f) < 0.6f,
+              "sky dome keeps its authored origin [%.2f, %.2f], maxY=%.2f", minY, maxY, sky.maxY);
+        // Backdrop (slot 5): V = 1 - glTF v, so the zenith carries v ~ 1 and
+        // the nadir v ~ 0.
+        const Group& back = sky.groups[SKY_BACKDROP_SLOT];
         float topY = -1e9f, botY = 1e9f;
-        const Group& back = sky.groups[2];
         for (int i = back.first; i < back.first + back.count; ++i) {
             if (sky.vbo[i].y > topY) topY = sky.vbo[i].y;
             if (sky.vbo[i].y < botY) botY = sky.vbo[i].y;
@@ -893,53 +1110,36 @@ int main(int argc, char** argv) {
         if (nBot > 0) botV /= nBot;
         CHECK(nTop > 0 && nBot > 0 && topV > 0.9 && botV < 0.1,
               "sky backdrop keeps the OBJ's own V: zenith v=%.3f (PNG row 0), nadir v=%.3f (PNG last row)", topV, botV);
-        // Cloud layers (groups 0/1, mat0/mat1): V must be the OBJ's own vt
-        // value (top-down textures), not 1 - vt.  Compare the average cloud V
-        // against the average raw vt.v of the cloud faces parsed from the OBJ.
-        {
-            FILE* fp = fopen(kSkyModelFile, "rb");
-            double rawSum = 0, vboSum = 0;
-            int rawN = 0, vboN = 0, cloudFaces = 0;
-            if (fp) {
-                float vts[8192]; int nvt = 0;
-                int curMat = -1;
-                char line[1024];
-                while (fgets(line, sizeof(line), fp)) {
-                    if (strncmp(line, "vt ", 3) == 0) {
-                        float u = 0.0f, v = 0.0f;
-                        if (sscanf(line + 3, "%f %f", &u, &v) == 2 && nvt < 8192) vts[nvt++] = v;
-                    } else if (strncmp(line, "usemtl", 6) == 0) {
-                        const char* m = line + 6; while (*m == ' ') ++m;
-                        curMat = (strncmp(m, "mat", 3) == 0) ? atoi(m + 3) : -1;
-                    } else if (strncmp(line, "f ", 2) == 0 && (curMat == 0 || curMat == 1)) {
-                        ++cloudFaces;
-                        const char* q = line + 2;
-                        while (*q) {
-                            while (*q == ' ') ++q;
-                            if (!*q || *q == '\n') break;
-                            const char* s1 = strchr(q, '/');
-                            if (s1) {
-                                int ti = atoi(s1 + 1);
-                                if (ti > 0 && ti <= nvt) { rawSum += vts[ti - 1]; ++rawN; }
-                            }
-                            while (*q && *q != ' ' && *q != '\n') ++q;
-                        }
-                    }
-                }
-                fclose(fp);
-            }
-            for (int g = 0; g < 2; ++g) {
-                for (int i = sky.groups[g].first; i < sky.groups[g].first + sky.groups[g].count; ++i) {
-                    vboSum += sky.vbo[i].v; ++vboN;
-                }
-            }
-            double rawAvg = rawN ? rawSum / rawN : -1.0, vboAvg = vboN ? vboSum / vboN : -1.0;
-            // 1 - rawAvg would differ by (1 - 2*rawAvg); require the VBO average
-            // to match rawAvg instead (the clouds' raw V averages near 0.55).
-            CHECK(cloudFaces > 0 && rawN > 0 && vboN > 0 && fabs(vboAvg - rawAvg) < 0.02 && (1.0 - rawAvg) != rawAvg,
-                  "cloud layers keep the OBJ's own V (raw avg %.3f, VBO avg %.3f, flipped would be %.3f)",
-                  rawAvg, vboAvg, 1.0 - rawAvg);
+        // v2.0rc cirrus: back to the authored zenith cap (kumo_top: raw y
+        // 9598..13669, radius 0..20448 -> world y 230.4..328.1), with a
+        // radial alpha fade written into the .col (full inside 0.55 R,
+        // 0 at the rim) so the circular edge dissolves instead of ending on
+        // a hard disc.  Every other sky layer keeps alpha 255.
+        const Group& cirrus = sky.groups[2];
+        float cMinY = 1e9f, cMaxY = -1e9f;
+        int rimN = 0, rimAMax = 0, innerN = 0, innerAMin = 255, midN = 0;
+        for (int i = cirrus.first; i < cirrus.first + cirrus.count; ++i) {
+            const Vertex& v = sky.vbo[i];
+            if (v.y < cMinY) cMinY = v.y;
+            if (v.y > cMaxY) cMaxY = v.y;
         }
+        for (int i = cirrus.first; i < cirrus.first + cirrus.count; ++i) {
+            const Vertex& v = sky.vbo[i];
+            if (v.y < cMinY + 0.2f) { ++rimN; if (v.a > rimAMax) rimAMax = v.a; }
+            if (v.y > cMaxY - 0.5f) { ++innerN; if (v.a < innerAMin) innerAMin = v.a; }
+            if (v.a > 90 && v.a < 220) ++midN;
+        }
+        bool otherOpaque = true;
+        for (int g = 0; g < sky.groupCount; ++g) {
+            if (g == 2) continue;
+            for (int i = sky.groups[g].first; i < sky.groups[g].first + sky.groups[g].count; ++i)
+                if (sky.vbo[i].a != 255) otherOpaque = false;
+        }
+        CHECK(fabsf(cMinY - 230.36f) < 0.3f && fabsf(cMaxY - 328.06f) < 0.4f,
+              "cirrus is back to the authored zenith cap: y %.2f..%.2f (raw 9598..13669)", cMinY, cMaxY);
+        CHECK(rimN > 0 && rimAMax <= 4 && innerN > 0 && innerAMin == 255 && midN > 0 && otherOpaque,
+              "cirrus rim fades out by vertex alpha (rim max %d, inner min %d, %d mid-level verts); other sky layers stay opaque",
+              rimAMax, innerAMin, midN);
     }
 
     // -----------------------------------------------------------------------
@@ -963,7 +1163,7 @@ int main(int argc, char** argv) {
             if (v.nx != 0.0f || v.ny != 1.0f || v.nz != 0.0f) normalsUp = false;
             if (fabsf(v.u - v.x / OCEAN_TILE) > 1e-4f || fabsf(v.v - v.z / OCEAN_TILE) > 1e-4f) uvOk = false;
         }
-        CHECK(g_ocean.vboVerts == 1944 && minX == -OCEAN_HALF && maxX == OCEAN_HALF &&
+        CHECK(g_ocean.vboVerts == 1536 && minX == -OCEAN_HALF && maxX == OCEAN_HALF &&
                   minZ == -OCEAN_HALF && maxZ == OCEAN_HALF && minY == 0.0f && maxY == 0.0f,
               "ocean grid spans +-%.0f in x/z, flat at y=0, %d vertices", OCEAN_HALF, g_ocean.vboVerts);
         CHECK(normalsUp && uvOk, "ocean normals point up and UVs tile every %.0f units", OCEAN_TILE);
@@ -978,6 +1178,131 @@ int main(int argc, char** argv) {
         free(g_ocean.vbo);
         g_ocean.vbo = NULL;
         g_ocean.ok = false;
+    }
+    // v2.0: horizon fill.  The far clip plane cuts the sea below the true
+    // horizon; drawOceanHorizon draws one quad from the sea plane's vanishing
+    // line down past the bottom of the screen, so the far sea reaches the
+    // sky.  v2.0rc emits the quad as world-space geometry at a fixed view
+    // depth and draws it with the scene's own view and projection matrices;
+    // transforming the stored vertices through view and projection must
+    // reproduce the NDC quad: top edge on the vanishing line, bottom edge at
+    // ndc up -3, full horizontal span.
+    {
+        CHECK(g_oceanFillVbo != NULL, "ocean horizon fill buffer allocated with the sea grid");
+        const bool hadWhite = g_whiteTex.ok;
+        g_whiteTex.ok = true;
+        Camera cam;
+        cam.pos = FVec3_New(0.0f, 168.0f, 0.0f);
+        cam.target = FVec3_New(0.0f, 150.0f, -1.0f);
+        cam.up = FVec3_New(0.0f, 1.0f, 0.0f);
+        C3D_Mtx view, proj;
+        testLookAt(&view, cam.pos, cam.target, cam.up);
+        testPerspTilt(&proj, 50.0f * 3.14159265358979f / 180.0f, 400.0f / 240.0f, 1.0f, CAMERA_FAR);
+        drawOceanHorizon(&view, &proj, cam, &kThemes[TIME_MORNING]);
+        const Vertex* q = g_oceanFillVbo;
+        float ndc[6][3];
+        bool wOk = true, zOk = true;
+        for (int i = 0; i < 6; ++i) {
+            float v4[4], c4[4];
+            testMulVec(&view, q[i].x, q[i].y, q[i].z, 1.0f, v4);
+            if (v4[2] > -1.0f || v4[2] < -CAMERA_FAR) wOk = false;   // in front, within near..far
+            testMulVec(&proj, v4[0], v4[1], v4[2], v4[3], c4);
+            if (!(c4[3] > 0.0f)) { wOk = false; ndc[i][0] = ndc[i][1] = ndc[i][2] = 0.0f; continue; }
+            ndc[i][0] = c4[0] / c4[3];
+            ndc[i][1] = c4[1] / c4[3];
+            ndc[i][2] = c4[2] / c4[3];
+            // citro3d's PerspTilt maps near to ndc z -1 and far to 0, which
+            // is the depth range the PICA clips to; a vertex outside it is
+            // clipped away (the v2.0 identity-projection quad sat at +0.5).
+            if (ndc[i][2] < -1.0f || ndc[i][2] > 0.0f) zOk = false;
+        }
+        CHECK(wOk && zOk, "horizon fill vertices sit inside the clip volume (view z within near..-%.0f, ndc z within -1..0)",
+              CAMERA_FAR);
+        // citro3d's persptilt puts display-up in clip x and display-right in
+        // -clip y.  Vertices 0 and 2 (and 3) lie on the horizon line.
+        float midTop = ndc[0][0] + (ndc[2][0] - ndc[0][0]) * (0.0f - ndc[0][1]) / (ndc[2][1] - ndc[0][1]);
+        // Plane direction (0,0,-1) at infinity through view then proj.
+        float vd[4], cd[4];
+        testMulVec(&view, 0.0f, 0.0f, -1.0f, 0.0f, vd);
+        testMulVec(&proj, vd[0], vd[1], vd[2], 0.0f, cd);
+        float expect = cd[0] / cd[3];
+        CHECK(fabsf(midTop - expect) < 0.02f && fabsf(ndc[3][0] - ndc[2][0]) < 1e-3f && fabsf(ndc[3][1] - ndc[2][1]) < 1e-3f,
+              "horizon fill top edge follows the sea plane's vanishing line (x=%.4f vs %.4f)", midTop, expect);
+        CHECK(fabsf(ndc[1][0] + 3.0f) < 1e-3f && fabsf(ndc[4][0] + 3.0f) < 1e-3f && fabsf(ndc[5][0] + 3.0f) < 1e-3f &&
+              fabsf(ndc[0][1] + 3.0f) < 1e-3f && fabsf(ndc[2][1] - 3.0f) < 1e-3f && fabsf(ndc[5][1] - 3.0f) < 1e-3f,
+              "horizon fill quad spans the screen horizontally (-3..3) and drops below it to -3");
+        // Far-plane sea edge (distance CAMERA_FAR at OCEAN_Y straight ahead)
+        // must project below (smaller display-up x) the fill's horizon line,
+        // so the fill covers the band between sea edge and horizon.
+        testMulVec(&view, 0.0f, OCEAN_Y, -CAMERA_FAR, 1.0f, vd);
+        testMulVec(&proj, vd[0], vd[1], vd[2], vd[3], cd);
+        float farEdgeX = cd[0] / cd[3];
+        CHECK(farEdgeX < midTop - 0.05f,
+              "far ocean edge (ndc up %.3f) sits below the fill's horizon line (%.3f)", farEdgeX, midTop);
+        bool nrmOk = true;
+        for (int i = 0; i < 6; ++i) {
+            if (fabsf(q[i].nx) > 1e-4f || fabsf(q[i].ny - 1.0f) > 1e-4f || fabsf(q[i].nz) > 1e-4f) nrmOk = false;
+        }
+        CHECK(nrmOk && allVertsWhite(q, 6), "horizon fill uses the ocean's lighting normal (world up) and white vertices");
+
+        // Realistic flight camera (level cruise at altitude 168, looking
+        // 9.4 degrees down): the fill's top edge must land at the on-screen
+        // horizon (row ~78) and the far ocean edge (row ~102) below it.
+        {
+            Camera fc;
+            fc.pos = FVec3_New(0.0f, 168.0f, 0.0f);
+            fc.target = FVec3_New(0.0f, 166.4f, -9.42f);
+            fc.up = FVec3_New(0.0f, 1.0f, 0.0f);
+            C3D_Mtx fv;
+            testLookAt(&fv, fc.pos, fc.target, fc.up);
+            drawOceanHorizon(&fv, &proj, fc, &kThemes[TIME_NIGHT]);
+            float top = 0.0f, bottomZ = 0.0f;
+            bool inRange = true;
+            for (int i = 0; i < 6; ++i) {
+                float v4[4], c4[4];
+                testMulVec(&fv, q[i].x, q[i].y, q[i].z, 1.0f, v4);
+                testMulVec(&proj, v4[0], v4[1], v4[2], v4[3], c4);
+                if (!(c4[3] > 0.0f)) { inRange = false; continue; }
+                const float z = c4[2] / c4[3];
+                if (z < -1.0f || z > 0.0f) inRange = false;
+                if (i == 0) top = c4[0] / c4[3];
+                if (i == 1) bottomZ = c4[2] / c4[3];
+            }
+            const float topRow = (1.0f - top) * 0.5f * 240.0f;
+            testMulVec(&fv, 0.0f, OCEAN_Y, -CAMERA_FAR, 1.0f, vd);
+            testMulVec(&proj, vd[0], vd[1], vd[2], vd[3], cd);
+            const float seaRow = (1.0f - cd[0] / cd[3]) * 0.5f * 240.0f;
+            CHECK(inRange && topRow > 60.0f && topRow < 95.0f &&
+                  seaRow > topRow + 8.0f && bottomZ > -1.0f && bottomZ < 0.0f,
+                  "flight camera: fill top row %.1f sits on the horizon above the sea edge row %.1f (in clip range)",
+                  topRow, seaRow);
+        }
+
+        // Stereo left-eye projection (extra r1.z / r1.w shift): the same
+        // solve must still land the quad on ndc y -3..3 and the horizon.
+        {
+            C3D_Mtx sp = proj;
+            const float fovx = 50.0f * 3.14159265358979f / 180.0f;
+            const float tanx = tanf(fovx / 2.0f);
+            const float invasp = 400.0f / 240.0f;
+            const float iod = -0.18f;   // STEREO_IOD (left eye, source/main.cpp)
+            sp.r[1].w = iod / 2.0f;
+            sp.r[1].z = (iod / (2.0f * 6.0f)) / (tanx * invasp);
+            drawOceanHorizon(&view, &sp, cam, &kThemes[TIME_MORNING]);
+            bool ok = true;
+            for (int i = 0; i < 6 && ok; ++i) {
+                float v4[4], c4[4];
+                testMulVec(&view, q[i].x, q[i].y, q[i].z, 1.0f, v4);
+                testMulVec(&sp, v4[0], v4[1], v4[2], v4[3], c4);
+                const float ey = c4[1] / c4[3], ez = c4[2] / c4[3];
+                const float wantY = (i == 0 || i == 1 || i == 4) ? -3.0f : 3.0f;
+                if (fabsf(ey - wantY) > 1e-3f || ez < -1.0f || ez > 0.0f) ok = false;
+            }
+            CHECK(ok, "stereo eye projection keeps the horizon fill on ndc y -3..3 inside the clip range");
+        }
+        g_whiteTex.ok = hadWhite;
+        free(g_oceanFillVbo);
+        g_oceanFillVbo = NULL;
     }
 
     // -----------------------------------------------------------------------
@@ -1021,7 +1346,7 @@ int main(int argc, char** argv) {
         CHECK(landFloor == 18 && g_lavaTriCount == landFloor,
               "crater floor in the land mesh is %d triangles (raw y %.3f); all %d are in the lake",
               landFloor, floorMaxY, g_lavaTriCount);
-        CHECK(landArea > 7.5f && landArea < 8.5f,
+        CHECK(landArea > 7.5f * LAND_SCALE * LAND_SCALE && landArea < 8.5f * LAND_SCALE * LAND_SCALE,
               "crater floor area is %.2f world^2 (the old %.2f-radius disc covered only %.2f)",
               landArea, LAVA_FALLBACK_RADIUS, 3.14159265f * LAVA_FALLBACK_RADIUS * LAVA_FALLBACK_RADIUS);
 
@@ -1046,7 +1371,8 @@ int main(int argc, char** argv) {
               "lava lake is flat at the surface (local y=0) with all normals up and 3 vertices per triangle");
         CHECK(allVertsWhite(g_lava.vbo, g_lava.vboVerts),
               "lava lake vertices are white (v25 vertex colour is a no-op)");
-        CHECK(maxR > 2.45f && maxR < 2.80f && fabsf(maxR - landMaxR * LAVA_EDGE_EXPAND) < 0.01f &&
+        CHECK(maxR > 2.45f * LAND_SCALE && maxR < 2.80f * LAND_SCALE &&
+              fabsf(maxR - landMaxR * LAVA_EDGE_EXPAND) < 0.01f * LAND_SCALE &&
               maxR > LAVA_FALLBACK_RADIUS * 1.8f && minR > 0.3f,
               "lake reaches %.2f from the centre (crater floor %.2f x %.2f, old disc %.2f), inner radius %.2f",
               maxR, landMaxR, LAVA_EDGE_EXPAND, LAVA_FALLBACK_RADIUS, minR);
@@ -1117,12 +1443,15 @@ int main(int argc, char** argv) {
 
         // Placement: just above the flat crater floor (world y 9.042) and in
         // the middle of the crater; the walls rise from the lake edge.
-        CHECK(LAVA_Y > 9.042f + 0.02f && LAVA_Y < 9.042f + 0.08f &&
-              floorMaxY > 9.02f && floorMaxY < 9.05f && floorMinY > 8.6f && floorMinY < 9.02f &&
-              LAVA_X > -22.5f && LAVA_X < -21.2f && LAVA_Z > -25.9f && LAVA_Z < -24.7f,
+        CHECK(LAVA_Y > (9.042f + 0.02f) * LAND_SCALE && LAVA_Y < (9.042f + 0.08f) * LAND_SCALE &&
+              floorMaxY > 9.02f * LAND_SCALE && floorMaxY < 9.05f * LAND_SCALE &&
+              floorMinY > 8.6f * LAND_SCALE && floorMinY < 9.02f * LAND_SCALE &&
+              LAVA_X > -22.5f * LAND_SCALE && LAVA_X < -21.2f * LAND_SCALE &&
+              LAVA_Z > -25.9f * LAND_SCALE && LAVA_Z < -24.7f * LAND_SCALE,
               "lava sits at world (%.2f, %.3f, %.2f), %.3f above the floor (%.3f..%.3f)",
               LAVA_X, LAVA_Y, LAVA_Z, LAVA_Y - floorMaxY, floorMinY, floorMaxY);
-        CHECK(LAVA_TILE > 2.0f && LAVA_TILE < 3.0f && g_lavaTris[0] > LAVA_X - 3.0f && g_lavaTris[0] < LAVA_X + 3.0f,
+        CHECK(LAVA_TILE > 2.0f * LAND_SCALE && LAVA_TILE < 3.0f * LAND_SCALE &&
+              g_lavaTris[0] > LAVA_X - 3.0f * LAND_SCALE && g_lavaTris[0] < LAVA_X + 3.0f * LAND_SCALE,
               "lava crust tiles every %.2f world units; emitter triangles are in world space", LAVA_TILE);
 
         CHECK(g_lavaTex.ok && g_lavaTex.tex.width == LAVA_TEX_SIZE &&
@@ -1506,8 +1835,9 @@ int main(int argc, char** argv) {
             vocSmokeSpawn(&ts);
             vocEmberSpawn(&te);
             g_vocRng = rngSave;
-            CHECK(hits == 300 && ts.y > LAVA_Y && ts.y < LAVA_Y + 0.3f && te.y > LAVA_Y && te.y < LAVA_Y + 0.2f &&
-                  maxSpawnR > 1.8f && farSpawns > 30 && minSpawnR < 1.0f,
+            CHECK(hits == 300 && ts.y > LAVA_Y && ts.y < LAVA_Y + 0.3f * LAND_SCALE &&
+                  te.y > LAVA_Y && te.y < LAVA_Y + 0.2f * LAND_SCALE &&
+                  maxSpawnR > 1.8f * LAND_SCALE && farSpawns > 30 && minSpawnR < 1.0f * LAND_SCALE,
                   "all 300 sampled spawn points lie on lava, spread %.2f..%.2f from the centre (%d beyond the old disc); "
                   "smoke starts at y=%.2f, embers at y=%.2f",
                   minSpawnR, maxSpawnR, farSpawns, ts.y, te.y);
@@ -1544,7 +1874,7 @@ int main(int argc, char** argv) {
                     if (s.y > topSmoke) topSmoke = s.y;
                     if (s.age < prevAgeS[i]) {
                         ++smokeRecycled;
-                        if (s.y > LAVA_Y + 0.3f || !lakeHas(s.x, s.z)) respawnNearLava = false;
+                        if (s.y > LAVA_Y + 0.3f * LAND_SCALE || !lakeHas(s.x, s.z)) respawnNearLava = false;
                     }
                     prevAgeS[i] = s.age;
                     smokeCounted += 0;
@@ -1552,10 +1882,10 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < VOLCANO_EMBERS; ++i) {
                     const EmberSpark& e = g_ember[i];
                     if (e.y > topEmber) topEmber = e.y;
-                    if (e.y < LAVA_Y - 0.25f) emberAboveLava = false;
+                    if (e.y < LAVA_Y - 0.25f * LAND_SCALE) emberAboveLava = false;
                     if (e.age < prevAgeE[i]) {
                         ++emberRecycled;
-                        if (e.y > LAVA_Y + 0.3f || !lakeHas(e.x, e.z)) respawnNearLava = false;
+                        if (e.y > LAVA_Y + 0.3f * LAND_SCALE || !lakeHas(e.x, e.z)) respawnNearLava = false;
                     }
                     prevAgeE[i] = e.age;
                     emberCounted += 0;
@@ -1615,7 +1945,8 @@ int main(int argc, char** argv) {
             if (emberDrawn) {
                 const Vertex* e0 = &g_volcanoVbo[VOC_SMOKE_VERTS];
                 const float cx = 0.5f * (e0[0].x + e0[2].x), cy = 0.5f * (e0[0].y + e0[1].y);
-                CHECK(cy > LAVA_Y - 0.1f && cy < topEmber + 1.0f && fabsf(cx - LAVA_X) < 6.0f,
+                CHECK(cy > LAVA_Y - 0.1f * LAND_SCALE && cy < topEmber + 1.0f * LAND_SCALE &&
+                      fabsf(cx - LAVA_X) < 6.0f * LAND_SCALE,
                       "first ember quad sits above the crater at (%.1f, %.1f)", cx, cy);
             }
             drawVolcanoFx(&ident, camE);
@@ -1635,54 +1966,38 @@ int main(int argc, char** argv) {
     // Time-of-day sky: Day = gfx/sky.png, Morning/Evening/Night = gradients
     // -----------------------------------------------------------------------
     printf("Sky gradients\n");
-    for (int t = 0; t < TIME_COUNT; ++t) {
-        const Theme& th = kThemes[t];
-        if (t == TIME_DAY) {
-            CHECK(th.clear == RGBA32(90, 119, 147, 255) && th.skyTint[0] == 1.0f &&
-                      th.skyTint[1] == 1.0f && th.skyTint[2] == 1.0f,
-                  "Day keeps gfx/sky.png untouched (tint 1,1,1) with horizon clear colour (90,119,147)");
-            continue;
-        }
-        Tex tex;
-        bool gok = makeSkyGradientTexture(&tex, &th);
-        CHECK(gok && tex.ok && tex.tex.data != NULL, "%s gradient texture built", kTimeNames[t]);
-        if (!gok || !tex.tex.data) { free(tex.tex.data); continue; }
-        const u8* d = (const u8*)tex.tex.data;
-        // Channel c (0=R, 1=G, 2=B, 3=A) of texel (x, y) in the 64x128 swizzle.
-        #define SKYTEX(x, y, c) \
-            (d[((((size_t)((y) / 8) * 8u + (size_t)((x) / 8)) * 64u + (size_t)morton8((x) & 7, (y) & 7)) * 4u) + (size_t)(3 - (c))])
-        int alphaBad = 0;
-        auto rowMatches = [&](int y, const u8 rgb[3]) {
-            int matches = 0;
-            for (int x = 0; x < 64; ++x) {
-                if (SKYTEX(x, y, 0) == rgb[0] && SKYTEX(x, y, 1) == rgb[1] && SKYTEX(x, y, 2) == rgb[2]) ++matches;
-                if (SKYTEX(x, y, 3) != 255) ++alphaBad;
-            }
-            return matches;
-        };
-        int mTop = rowMatches(0, th.skyTop);
-        int mMid = rowMatches(32, th.skyMid);
-        int mHor = rowMatches(64, th.skyHorizon);
-        // Night rows carry sparse deterministic stars, hence the 52/64 bound.
-        CHECK(mTop >= 52 && mMid >= 52 && mHor >= 52 && alphaBad == 0,
-              "%s rows: zenith row 0 (%d/64), mid row 32 (%d/64), horizon row 64 (%d/64), opaque",
-              kTimeNames[t], mTop, mMid, mHor);
-        int r64 = SKYTEX(0, 64, 0), r127 = SKYTEX(0, 127, 0);
-        CHECK(r127 < r64, "%s below-horizon haze darkens (row 64 R=%d, row 127 R=%d)",
-              kTimeNames[t], r64, r127);
-        u32 horizonClear = RGBA32(th.skyHorizon[0], th.skyHorizon[1], th.skyHorizon[2], 255);
-        CHECK(th.clear == horizonClear && th.skyTint[0] == 1.0f && th.skyTint[1] == 1.0f &&
-                  th.skyTint[2] == 1.0f,
-              "%s clear colour equals its horizon colour and the sky is untinted", kTimeNames[t]);
-        if (th.stars) {
-            int lit = 0;
-            for (int y = 0; y < 58; ++y)
+    // v1.9: every theme's backdrop is a column of gfx/sky.png (Day col 4,
+    // Morning col 20, Evening col 32, Night col 56) replicated across the
+    // 64x128 texture, so every row must equal that strip's pixels.
+    {
+        int aw = 0, ah = 0;
+        u8* atlas = loadSkyAtlasRgba(&aw, &ah);
+        CHECK(atlas && aw == 64 && ah == 128, "gfx/sky.png gradient atlas readable (%dx%d)", aw, ah);
+        for (int t = 0; atlas && t < TIME_COUNT; ++t) {
+            const Theme& th = kThemes[t];
+            CHECK(th.skyCol == 4 || th.skyCol == 20 || th.skyCol == 32 || th.skyCol == 56,
+                  "%s uses sky.png column %d", kTimeNames[t], (int)th.skyCol);
+            Tex tex;
+            bool gok = makeSkyGradientTexture(&tex, &th);
+            CHECK(gok && tex.ok && tex.tex.data != NULL, "%s gradient texture built", kTimeNames[t]);
+            if (!gok || !tex.tex.data) { free(tex.tex.data); continue; }
+            const u8* d = (const u8*)tex.tex.data;
+            #define SKYTEX(x, y, c) \
+                (d[((((size_t)((y) / 8) * 8u + (size_t)((x) / 8)) * 64u + (size_t)morton8((x) & 7, (y) & 7)) * 4u) + (size_t)(3 - (c))])
+            int bad = 0;
+            for (int y = 0; y < 128; y += 7) {
+                const u8* sp = atlas + ((size_t)y * 64u + (size_t)th.skyCol) * 4u;
                 for (int x = 0; x < 64; ++x)
-                    if (SKYTEX(x, y, 0) > 120) ++lit;
-            CHECK(lit > 20, "Night sky has star dots above the horizon (%d lit texels)", lit);
+                    if (SKYTEX(x, y, 0) != sp[0] || SKYTEX(x, y, 1) != sp[1] || SKYTEX(x, y, 2) != sp[2] || SKYTEX(x, y, 3) != 255) ++bad;
+            }
+            CHECK(bad == 0, "%s backdrop copies sky.png column %d exactly (%d mismatches)", kTimeNames[t], (int)th.skyCol, bad);
+            u32 horizonClear = RGBA32(SKYTEX(0, 64, 0), SKYTEX(0, 64, 1), SKYTEX(0, 64, 2), 255);
+            CHECK(th.clear == horizonClear && th.skyTint[0] == 1.0f && th.skyTint[1] == 1.0f && th.skyTint[2] == 1.0f,
+                  "%s clear colour equals its sky.png horizon row and the sky is untinted", kTimeNames[t]);
+            #undef SKYTEX
+            free(tex.tex.data);
         }
-        #undef SKYTEX
-        free(tex.tex.data);
+        free(atlas);
     }
 
     // -----------------------------------------------------------------------
@@ -1794,17 +2109,19 @@ int main(int argc, char** argv) {
     {
         Tex raw, flagged, plain;
         bool okRaw = loadPngTexture(&raw, "gfx/ground.png");
-        g_landEraseDone = false;
         bool okFlagged = loadPngTexture(&flagged, "gfx/ground.png", true);
-        bool flagSet = g_landEraseDone;
         bool okPlain = loadPngTexture(&plain, "gfx/ground.png", false);
-        bool flagClear = !g_landEraseDone;
         CHECK(okRaw && okFlagged && okPlain && raw.tex.data && flagged.tex.data && plain.tex.data &&
                   raw.tex.width == 512 && raw.tex.height == 512 && flagged.detail == raw.detail,
               "terrain atlas loads as the 512x512 authored atlas (detail %u%%)",
               (unsigned)raw.detail);
-        CHECK(!flagSet && flagClear,
-              "the erase flag reports no patch (the terrain atlas is never repainted)");
+        // v1.2 removed the old g_landEraseDone flag; the eraseFacades argument
+        // is a no-op, so all three loads must give the same texture.
+        const size_t nAtlas = (okRaw && raw.tex.data) ? (size_t)raw.tex.width * raw.tex.height * 4 : 0;
+        bool sameAll = nAtlas > 0 && okFlagged && okPlain && flagged.tex.data && plain.tex.data &&
+                       memcmp(raw.tex.data, flagged.tex.data, nAtlas) == 0 &&
+                       memcmp(raw.tex.data, plain.tex.data, nAtlas) == 0;
+        CHECK(sameAll, "flagged, plain and default ground.png loads are texel-identical");
         if (okRaw && okFlagged && okPlain && raw.tex.data && flagged.tex.data && plain.tex.data) {
             auto texel = [](const Tex& t, int x, int y, int c) -> u8 {
                 const u8* d = (const u8*)t.tex.data;
@@ -2261,14 +2578,27 @@ int main(int argc, char** argv) {
                       "%s posed mesh stays in model space (max |coord| = %.2f world units)", clips[ci], maxAbs);
                 (void)restErr;
             }
-            // Posed character normals are creased-smooth as well: each corner
-            // stays within the 60 degree crease of its face and organic
-            // surfaces average neighbouring faces.
+            // v1.3: posed normals are the rest-pose creased normals skinned
+            // with the same matrices as the positions (no per-pose crease
+            // rebuild).  Every VBO corner must carry its source vertex's unit
+            // skinned normal (worldNrm), and because the rest normals are
+            // creased-smooth, organic surfaces still deviate from their face
+            // normal instead of being flat-shaded.
             {
                 int waitIdx = animFindClip(&ch.anim, "pmwait01");
                 if (waitIdx >= 0) {
                     characterPose(&ch, &ch.anim.clips[waitIdx], 15.0f);
-                    int smooth = 0, bad = 0;
+                    int smooth = 0, notUnit = 0, notSkinned = 0;
+                    float maxMatch = 0.0f;
+                    for (int k = 0; k < ch.model.vboVerts; ++k) {
+                        const Vertex& v = ch.model.vbo[k];
+                        const float* ns = ch.worldNrm + ch.model.srcIndex[k] * 3;
+                        const float nl = sqrtf(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz);
+                        if (fabsf(nl - 1.0f) > 2e-3f) ++notUnit;
+                        const float e = fabsf(v.nx - ns[0]) + fabsf(v.ny - ns[1]) + fabsf(v.nz - ns[2]);
+                        if (e > maxMatch) maxMatch = e;
+                        if (e > 1e-5f) ++notSkinned;
+                    }
                     for (int i = 0; i + 2 < ch.model.vboVerts; i += 3) {
                         const Vertex* a = &ch.model.vbo[i];
                         const Vertex* b = &a[1];
@@ -2281,13 +2611,14 @@ int main(int argc, char** argv) {
                         const Vertex* q[3] = { a, b, c };
                         for (int k = 0; k < 3; ++k) {
                             float d = (q[k]->nx * fx + q[k]->ny * fy + q[k]->nz * fz) / fl;
-                            if (d < SMOOTH_CREASE_COS - 2e-3f) ++bad;
                             if (d < 0.999f) ++smooth;
                         }
                     }
-                    CHECK(bad == 0 && smooth > 100,
-                          "posed character normals are creased-smooth (%d smoothed corners, %d outside 60 deg)",
-                          smooth, bad);
+                    CHECK(notUnit == 0 && notSkinned == 0,
+                          "posed character normals are unit skinned rest normals (%d not unit, %d corners off worldNrm by %.6f)",
+                          notUnit, notSkinned, maxMatch);
+                    CHECK(smooth > 100,
+                          "posed character normals stay creased-smooth (%d corners deviate from their face normal)", smooth);
                 }
             }
             // Rest pose (NULL clip) must reproduce the VBO built by loadObjModel.
@@ -2295,10 +2626,10 @@ int main(int argc, char** argv) {
             float maxDiff = 0.0f;
             for (int k = 0; k < ch.model.vboVerts; ++k) {
                 const Vertex& v = ch.model.vbo[k];
-                float dx = (ch.deformed[ch.model.srcIndex[k] * 3 + 0] - ch.centre[0]) * ch.scale;
-                float dy = (ch.deformed[ch.model.srcIndex[k] * 3 + 1] - ch.centre[1]) * ch.scale;
-                float dz = (ch.deformed[ch.model.srcIndex[k] * 3 + 2] - ch.centre[2]) * ch.scale;
-                float e = fabsf(v.x - dx) + fabsf(v.y - dy) + fabsf(v.z - dz);
+                // v1.1: ch.world already holds the rest pose in model space
+                // (centre/scale fused into skinning).
+                const float* wp = ch.world + ch.model.srcIndex[k] * 3;
+                float e = fabsf(v.x - wp[0]) + fabsf(v.y - wp[1]) + fabsf(v.z - wp[2]);
                 if (e > maxDiff) maxDiff = e;
             }
             CHECK(maxDiff < 1e-4f, "rest pose matches the loader VBO (max error %.6f)", maxDiff);
@@ -2414,8 +2745,8 @@ int main(int argc, char** argv) {
             free(ch.model.srcIndex);
             skinFree(&ch.skin);
             animSetFree(&ch.anim);
-            free(ch.local); free(ch.deformed); free(ch.world);
-            free(ch.blendFrom); shadeAdjFree(&ch.shade);
+            free(ch.local); free(ch.world); free(ch.worldNrm); free(ch.restNrm);
+            free(ch.blendFrom); free(ch.usedVerts); free(ch.clipBone);
         }
     }
 

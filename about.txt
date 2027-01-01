@@ -6,7 +6,49 @@ Ruby and Alpha Sapphire, built for the original Nintendo 3DS / 2DS with
 devkitARM, libctru and Citro3D.  See README.md for the full feature list,
 controls and build instructions.
 
-Version 1.0 (build tag "3D v1.0").
+Version 1.8 (build tag "3D v1.8"): the map and the ferry are rebuilt from the
+game's own model exports.  The island is now generated from sky_trip_map.gltf
+(48,989 faces, vertex colours, UVs taken straight from the export) instead of
+the old re-export, which restores objects that were missing before and keeps
+every shared position where it was.  A ferry converted from ship.gltf sails in
+a 46 second loop between the west mainland's south dock and Dewford's north
+shore, bobbing on the sea and trailing the wake plane with its V scrolling as
+in ship.json.  The lower screen gains a small map strip in the four free text
+rows, centred on the player marker like the original lower-screen layout
+(skytrip_lower.bclyt: a 320x240 map with the hero icon in the middle), with
+the ferry shown as F while it is in view of the strip.  Host tests: 360
+checks, 0 failed.
+Version 1.7 (build tag "3D v1.7"): a one-bug texture fix on top of v1.6.
+The rivers showed no water: they were painted as pale-green ribbons because
+the land model draws them as terrain triangles mapped to the light-green
+strip of ground.png instead of as water.  At load the 375 river faces are now
+moved into the water group, so they are drawn with the sea_b.png water
+texture and scroll like the lakes, as in the games.  Gameplay, geometry and
+performance are unchanged; collision ignores rivers like the lakes.
+Version 1.6 (build tag "3D v1.6"): a one-bug texture fix on top of v1.5.
+The dark navy wedge that appeared in the sea next to the south-east island was
+two raised coastal triangles of the ocean water mesh that the sea-sheet filter
+kept by height; the filter now drops any water piece connected to the ocean
+sheet as a whole, while the inland lakes, ponds and waterfall faces stay as
+they were.  Gameplay, geometry and performance are unchanged.
+Version 1.5 (build tag "3D v1.5"): a visual bug-fix release on top of 1.3.
+The sky dome's cloud layers are drawn again in every time of day (white by
+day, warm at morning and evening, dim blue at night) after being switched off
+since v10, and the stray flat navy patches that appeared over the open ocean
+near some coasts are gone: the sea-sheet filter now also drops the sheet faces
+that slope down from the ocean level.  Gameplay, geometry and performance are
+unchanged.
+Version 1.3 (build tag "3D v1.3"): a performance update on top of 1.2 -
+character normals are skinned from the rest pose instead of being rebuilt
+every pose, posed vertices are written to the GPU buffer in one pass, and the
+flight HUD only redraws the text rows that changed with faster glyph stores.
+Version 1.2 (build tag "3D v1.2") removed the setup-menu debug overlay (the
+texture check squares in the top corners and the land texture diagnostic line
+on the bottom screen).  Version 1.1 (build tag "3D v1.1") was a performance
+update on top of 1.0 - faster character skinning (only drawn vertices are
+skinned, cached clip/bone map, fused centring/scaling), lighter per-frame
+volcano effects and bottom-screen HUD redraws, and a -O3 build.  Version 1.0
+(build tag "3D v1.0") was the first full release.
 
 WHAT THE GAME DOES
 ------------------
@@ -65,3 +107,37 @@ about.txt               this file
 Runtime assets live inside MiniSkytrip-SD.zip (models/, gfx/*.png, audio/,
 skytrip/anim/); unzip it into the project root before running the host tests
 or building the SD folder.
+
+v1.5: fixed rainbow-smeared coastal cliff textures, clouds anchored at the
+horizon and scaled with the world, and the landmass enlarged to 3x so it is
+proportionate to the player models.
+
+v2.0 (build tag "3D v2.0"): the v2.0 release, fixing the bugs found in the
+v1.9 and v2.0rc device tests.
+The high cirrus layer (kumo_top) keeps its authored zenith cap, but its rim
+now fades out through a radial vertex-alpha fade in models/skytrip_sky.col
+(multiplied in by the vertex shader), so the circle edge is soft instead of
+a hard disc.  The sea grid was cut by the far clip plane about 5 degrees
+below the true horizon, leaving a band of clear colour between sea and sky;
+drawOceanHorizon fills the region below the sea plane's vanishing line in the
+far ocean's colour.  Its quad is now world-space geometry at a fixed view
+depth drawn with the normal view matrix and the scene's own projection (the
+first attempt swapped in an identity projection and left no pixels on the
+device); the ring is confirmed gone on the device (the temporary "Sea fill:"
+Perf diagnostic line has been removed again).  New in this build: the map's
+grass-path ribbons (394 terrain
+faces on the light-green grass-lane strip of ground.png) are no longer moved
+into the water group - v1.7 had done that as "rivers", which made some
+pathways render as blue ocean ribbons.  They stay on the terrain atlas; only
+the real inland water (lakes, ponds, waterfalls, 783 faces) uses sea_b.png.
+Host tests: asset_test 366 checks, 0 failed.  Tested on the device by the
+project owner and released as v2.0; copy the new MiniSkytrip-SD.zip to the SD
+card and check the build line reads 3D v2.0.
+
+v1.9: the sky gradient uses the game's sky.png strips for all four times of
+day (Day col 4, Morning col 20, Evening col 32, Night col 56), the sky dome is
+rebuilt from sky_trip_map.gltf with the high wispy clouds, horizon glow and
+star field visible in every theme, the decoded light animation is applied in every
+time of day (Night keeps the island lit via compensated base colours, a warm
+facade light map and raw-tint sky passes), and the ferry wake scrolls in
+the right direction.

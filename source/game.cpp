@@ -77,8 +77,8 @@ const char* Game_ModelForPokemon(PokemonChoice pokemon) {
 
 // Starts a flight from the last setup page: switches to APP_FLYING, resets
 // every maneuver/steering field, hovers (speed 0) at altitude level 5 at
-// (0, FLIGHT_MIN_Y + 5 steps, -30) heading +Z, asks for a HUD redraw and
-// raises evtStartFlight (the launch sound effect).
+// (0, FLIGHT_MIN_Y + 5 steps, -30 * LAND_SCALE) heading +Z, asks for a HUD
+// redraw and raises evtStartFlight (the launch sound effect).
 static void startFlight(Game* g) {
     g->state = APP_FLYING;
     g->flight.altitude = 5.0f;
@@ -95,7 +95,7 @@ static void startFlight(Game* g) {
     g->flight.distance = 0.0f;
     g->flight.x = 0.0f;
     g->flight.y = FLIGHT_MIN_Y + g->flight.altitude * FLIGHT_ALTITUDE_STEP;
-    g->flight.z = -30.0f;
+    g->flight.z = -30.0f * LAND_SCALE;   // the same spot south of the island
     g->flight.yaw = 0.0f;
     g->flight.pathTime = 0.0f;
     g->flight.boosting = false;
@@ -315,9 +315,9 @@ void Game_UpdateFlight(Game* g, u32 kHeld, float circleX, float circleY, float d
     // Circle Pad X steers left/right.  With the stick centred the Pokemon
     // flies straight ahead; nothing turns the camera on its own any more.
     // Steering also banks the Pokemon and the camera into the turn.  Full
-    // deflection turns at FLIGHT_TURN_RATE (1.1 rad/s = cruise speed over an
-    // 8-unit turn radius), so a full-lock turn at cruise sweeps its arc at
-    // the same world speed as straight flight.
+    // deflection turns at FLIGHT_TURN_RATE (1.1 rad/s = cruise speed over the
+    // FLIGHT_TURN_RADIUS circle), so a full-lock turn at cruise sweeps its
+    // arc at the same world speed as straight flight.
     float steer = circleX;
     if (steer < -1.0f) steer = -1.0f;
     if (steer > 1.0f)  steer = 1.0f;
@@ -351,9 +351,10 @@ void Game_UpdateFlight(Game* g, u32 kHeld, float circleX, float circleY, float d
     // drops below the collision floor at the new position: over the volcano,
     // ridges and buildings the Pokemon is pushed up instead of passing
     // through them (over water and flat land the floor is FLIGHT_MIN_Y).
-    // HUD km/h -> world units per second (FLIGHT_WORLD_PER_KMH): 40 km/h of
-    // forward cruise is FLIGHT_CRUISE_SPEED (8.8 units/s), 36 km/h of reverse
-    // is FLIGHT_REVERSE_SPEED (7.92 units/s), a 90 km/h boost is 19.8 units/s.
+    // HUD km/h -> world units per second (FLIGHT_WORLD_PER_KMH, which follows
+    // LAND_SCALE): 40 km/h of forward cruise is FLIGHT_CRUISE_SPEED (26.4
+    // units/s at scale 3), 36 km/h of reverse is FLIGHT_REVERSE_SPEED (23.76
+    // units/s), a 90 km/h boost is 59.4 units/s.
     float horizontalSpeed = f.speed * FLIGHT_WORLD_PER_KMH;
     f.x += sinf(f.yaw) * horizontalSpeed * dt;
     f.z += cosf(f.yaw) * horizontalSpeed * dt;

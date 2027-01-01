@@ -38,7 +38,10 @@ ifeq ($(strip $(3DSXTOOL)),)
 $(error 3dsxtool was not found under "$(DEVKITPRO)". Install the 3DS tools (3dstools) or set DEVKITPRO to the right installation)
 endif
 
-CXXFLAGS := -g -Wall -O2 $(ARCH) -I$(INCLUDES) -I$(BUILD) -I$(LIBCTRU)/include \
+# -O3 (v1.1) lets GCC inline the hot skinning/normal helpers and unroll the
+# fixed-size matrix loops; -fno-math-errno lets sqrtf compile to the VFP
+# instruction without the libm errno check.
+CXXFLAGS := -g -Wall -O3 -fno-math-errno $(ARCH) -I$(INCLUDES) -I$(BUILD) -I$(LIBCTRU)/include \
             -I$(PORTLIBS)/include \
             -fno-rtti -fno-exceptions -std=gnu++11
 LDFLAGS  := $(ARCH) -specs=3dsx.specs -L$(LIBCTRU)/lib -L$(DEVKITARM)/lib \

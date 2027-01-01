@@ -6,7 +6,9 @@
 #include "game.h"
 #include <cmath>
 
-// World size of one grid cell: 2 * 192 / 192 = 2 world units on each side.
+// World size of one grid cell: 2 * (192 * LAND_SCALE) / (192 * LAND_SCALE) =
+// 2 world units on each side.  The grid grows with the land (576 x 576 cells
+// covering +-576 at LAND_SCALE 3), so collision keeps the v1.4 precision.
 static const float kCellSize = (2.0f * WORLD_HALF_EXTENT) / (float)WORLD_GRID;
 
 // Highest triangle top per cell, 0 = nothing there (water / outside the map).

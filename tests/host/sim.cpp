@@ -163,13 +163,13 @@ int main() {
     for (int i = 0; i < 60; ++i) step(0, 0, 0.0f, 1.0f);       // full throttle up, 1 s
     expectTrue(g.flight.speed > 38.0f && g.flight.speed <= 40.01f,
                "holding the stick up accelerates to the 40 km/h forward speed");
-    expectTrue(fabsf(g.flight.x - x0) < 1e-3f && g.flight.z > z0 + 6.0f,
+    expectTrue(fabsf(g.flight.x - x0) < 1e-3f && g.flight.z > z0 + 6.0f * LAND_SCALE,
                "holding the stick up flies forward along the heading");
     want("Speed:     40 km/h   Boost: off");
     float zCruise = g.flight.z;
     for (int i = 0; i < 60; ++i) hold(0);                      // release: 1 s to stop
     expectTrue(fabsf(g.flight.speed) < 1.0f, "releasing the stick slows the Pokemon to a hover");
-    expectTrue(g.flight.z - zCruise < 3.0f && g.flight.z - zCruise > 1.0f,
+    expectTrue(g.flight.z - zCruise < 3.0f * LAND_SCALE && g.flight.z - zCruise > 1.0f * LAND_SCALE,
                "the Pokemon coasts to a stop instead of carrying on at cruise speed");
     float zStopped = g.flight.z;
     for (int i = 0; i < 30; ++i) hold(0);
@@ -330,14 +330,15 @@ int main() {
     // taken over and the Pokemon banks round in a U-turn back to the island.
     // ------------------------------------------------------------------
     g.flight.x = 0.0f;
-    g.flight.z = FLIGHT_BORDER_RADIUS - 4.0f;   // 4 units inside the border
+    g.flight.z = FLIGHT_BORDER_RADIUS - 4.0f * LAND_SCALE;   // 4 * LAND_SCALE units inside the border
     g.flight.yaw = 0.0f;                        // aimed straight out to sea
     g.flight.bank = 0.0f;
     g.flight.speed = 40.0f;
     float rInside = sqrtf(g.flight.x * g.flight.x + g.flight.z * g.flight.z);
     expectTrue(rInside < FLIGHT_BORDER_RADIUS, "border test starts inside the boundary");
-    // Hold the stick up (fly forward) the whole time: 4 units to the border at
-    // 8.8 units/s is about 27 frames, leaving ~32 frames of automatic turn.
+    // Hold the stick up (fly forward) the whole time: 4 * LAND_SCALE units to
+    // the border at FLIGHT_CRUISE_SPEED (26.4 units/s) is about 27 frames,
+    // leaving ~32 frames of automatic turn.
     for (int i = 0; i < 60; ++i) step(0, 0, 0.0f, 1.0f);
     expectTrue(g.flight.z > FLIGHT_BORDER_RADIUS, "the flight did cross the border");
     expectTrue(g.flight.yaw < -0.85f && g.flight.yaw > -1.45f,
@@ -384,14 +385,18 @@ int main() {
                "outside the collision grid the floor is the minimum flight height");
 
     // Synthetic obstacle 12 high over x 18..22, z 18..22 (building/volcano).
-    World_AddCollisionTriangle(18.0f, 12.0f, 18.0f, 22.0f, 12.0f, 18.0f, 21.0f, 12.0f, 22.0f);
-    expectTrue(World_TerrainHeight(20.0f, 20.0f) >= 12.0f,
+    // v1.5: the obstacle and the flight heights follow LAND_SCALE.
+    World_AddCollisionTriangle(18.0f * LAND_SCALE, 12.0f * LAND_SCALE, 18.0f * LAND_SCALE,
+                               22.0f * LAND_SCALE, 12.0f * LAND_SCALE, 18.0f * LAND_SCALE,
+                               21.0f * LAND_SCALE, 12.0f * LAND_SCALE, 22.0f * LAND_SCALE);
+    expectTrue(World_TerrainHeight(20.0f * LAND_SCALE, 20.0f * LAND_SCALE) >= 12.0f * LAND_SCALE,
                "synthetic obstacle is recorded in the height grid");
-    expectTrue(World_TerrainHeight(23.0f, 20.0f) >= 12.0f,
+    expectTrue(World_TerrainHeight(23.0f * LAND_SCALE, 20.0f * LAND_SCALE) >= 12.0f * LAND_SCALE,
                "neighbouring cells share the obstacle height");
-    expectTrue(World_TerrainHeight(60.0f, 60.0f) == 0.0f,
+    expectTrue(World_TerrainHeight(60.0f * LAND_SCALE, 60.0f * LAND_SCALE) == 0.0f,
                "far from the obstacle the terrain height is zero");
-    expectTrue(fabsf(World_FlightFloor(20.0f, 20.0f) - (12.0f + FLIGHT_CLEARANCE)) < 1e-4f,
+    expectTrue(fabsf(World_FlightFloor(20.0f * LAND_SCALE, 20.0f * LAND_SCALE) -
+                     (12.0f * LAND_SCALE + FLIGHT_CLEARANCE)) < 1e-4f,
                "the collision floor is obstacle height plus clearance");
     // A low triangle (top 3) stays under the minimum flight height.
     World_AddCollisionTriangle(-20.0f, 3.0f, 60.0f, -16.0f, 3.0f, 60.0f, -18.0f, 3.0f, 63.0f);
@@ -408,7 +413,7 @@ int main() {
 
     // Fly at altitude level 0 in the open: the Pokemon settles at FLIGHT_MIN_Y.
     g.flight.x = 0.0f;
-    g.flight.z = -30.0f;
+    g.flight.z = -30.0f * LAND_SCALE;
     g.flight.yaw = 0.0f;
     g.flight.speed = 0.0f;
     g.flight.altitude = 5.0f;
@@ -420,10 +425,10 @@ int main() {
     want("Altitude:  0 / 10");
 
     // Move over the synthetic obstacle at level 0: pushed up to its floor.
-    g.flight.x = 20.0f;
-    g.flight.z = 20.0f;
+    g.flight.x = 20.0f * LAND_SCALE;
+    g.flight.z = 20.0f * LAND_SCALE;
     hold(0);
-    expectTrue(fabsf(g.flight.y - (12.0f + FLIGHT_CLEARANCE)) < 1e-3f,
+    expectTrue(fabsf(g.flight.y - (12.0f * LAND_SCALE + FLIGHT_CLEARANCE)) < 1e-3f,
                "an obstacle stops the Pokemon at its collision floor");
     want("Altitude:  2 / 10");
     // Climb above it: level 2 (16) clears the 13.5 floor.
@@ -435,11 +440,11 @@ int main() {
     // Diving back into it stops at the floor instead of passing through.
     g.flight.altitude = 0.5f;
     hold(0);
-    expectTrue(fabsf(g.flight.y - (12.0f + FLIGHT_CLEARANCE)) < 1e-3f,
+    expectTrue(fabsf(g.flight.y - (12.0f * LAND_SCALE + FLIGHT_CLEARANCE)) < 1e-3f,
                "descending over an obstacle stops at its floor");
     // Fly off the obstacle at level 0: back down to the minimum height.
     g.flight.x = 0.0f;
-    g.flight.z = -30.0f;
+    g.flight.z = -30.0f * LAND_SCALE;
     g.flight.altitude = 0.0f;
     hold(0);
     expectTrue(fabsf(g.flight.y - FLIGHT_MIN_Y) < 1e-3f,
@@ -594,9 +599,9 @@ int main() {
         for (int i = 0; i < frames; ++i) Game_UpdateFlight(&m, 0, 0.0f, 1.0f, fdt);
         float vFwd = (m.flight.z - z0) / span;
         if (!(fabsf(m.flight.speed - FLIGHT_SPEED_FORWARD) < 0.05f &&
-              fabsf(vFwd - FLIGHT_CRUISE_SPEED) < 0.02f && fabsf(vFwd - 8.8f) < 0.02f &&
+              fabsf(vFwd - FLIGHT_CRUISE_SPEED) < 0.02f && fabsf(vFwd - 26.4f) < 0.02f &&
               fabsf(m.flight.x - xBefore) < 1e-4f)) {
-            std::cerr << "FAIL: forward cruise should move at FLIGHT_CRUISE_SPEED 8.8 units/s (got "
+            std::cerr << "FAIL: forward cruise should move at FLIGHT_CRUISE_SPEED 26.4 units/s (got "
                       << vFwd << " units/s at " << m.flight.speed << " km/h)\n";
             ++failures;
         }
@@ -611,7 +616,7 @@ int main() {
         if (!(fabsf(m.flight.speed + FLIGHT_SPEED_REVERSE) < 0.05f &&
               fabsf(vRev - FLIGHT_REVERSE_SPEED) < 0.02f &&
               vRev > vFwd * 0.85f && vRev < vFwd * 0.95f)) {
-            std::cerr << "FAIL: reverse should move at FLIGHT_REVERSE_SPEED 7.92 units/s = 90% of forward (got "
+            std::cerr << "FAIL: reverse should move at FLIGHT_REVERSE_SPEED 23.76 units/s = 90% of forward (got "
                       << vRev << " units/s = " << (100.0f * vRev / vFwd) << "% of forward at "
                       << m.flight.speed << " km/h)\n";
             ++failures;
@@ -628,7 +633,7 @@ int main() {
         float altUp = (m.flight.altitude - altBase) / span;
         if (!(fabsf(vUp - vFwd) < 0.02f && fabsf(vUp - FLIGHT_CRUISE_SPEED) < 0.02f &&
               fabsf(altUp - FLIGHT_CLIMB_RATE) < 1e-3f && fabsf(altUp - 1.76f) < 1e-3f)) {
-            std::cerr << "FAIL: climb should move at the forward cruise speed 8.8 units/s (got "
+            std::cerr << "FAIL: climb should move at the forward cruise speed 26.4 units/s (got "
                       << vUp << " units/s = " << altUp << " levels/s)\n";
             ++failures;
         }
@@ -637,15 +642,16 @@ int main() {
         float vDown = (yTop - m.flight.y) / span;
         if (!(fabsf(vDown - vFwd) < 0.02f && fabsf(vDown - FLIGHT_CRUISE_SPEED) < 0.02f &&
               fabsf(m.flight.altitude - altBase) < 1e-3f)) {
-            std::cerr << "FAIL: dive should move at the forward cruise speed 8.8 units/s (got "
+            std::cerr << "FAIL: dive should move at the forward cruise speed 26.4 units/s (got "
                       << vDown << " units/s, altitude " << altBase << " -> " << m.flight.altitude << ")\n";
             ++failures;
         }
         (void)altTop;
 
         // Steering at cruise: full right stick turns at FLIGHT_TURN_RATE
-        // (1.1 rad/s = cruise speed around an 8-unit radius) while the
-        // Pokemon keeps flying its arc at the same 8.8 units/s.
+        // (1.1 rad/s = cruise speed around the FLIGHT_TURN_RADIUS 24-unit
+        // circle at LAND_SCALE 3) while the Pokemon keeps flying its arc at
+        // the same 26.4 units/s.
         for (int i = 0; i < 180; ++i) Game_UpdateFlight(&m, 0, 0.0f, 1.0f, fdt);
         float yawStart = m.flight.yaw, px = m.flight.x, pz = m.flight.z, path = 0.0f;
         for (int i = 0; i < frames; ++i) {
@@ -660,7 +666,7 @@ int main() {
         float radius = vArc / yawRate;
         if (!(fabsf(vArc - vFwd) < 0.02f && fabsf(yawRate - FLIGHT_TURN_RATE) < 1e-3f &&
               fabsf(yawRate - 1.1f) < 1e-3f && fabsf(radius - FLIGHT_TURN_RADIUS) < 0.05f)) {
-            std::cerr << "FAIL: steering at cruise should turn at 1.1 rad/s on an 8-unit radius at 8.8 units/s (got "
+            std::cerr << "FAIL: steering at cruise should turn at 1.1 rad/s on the FLIGHT_TURN_RADIUS circle at 26.4 units/s (got "
                       << yawRate << " rad/s, radius " << radius << ", arc speed " << vArc << ")\n";
             ++failures;
         }
